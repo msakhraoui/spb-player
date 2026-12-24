@@ -37,7 +37,7 @@ func (p *Player) TogglePause() error {
 }
 
 func (p *Player) Seek(seconds float64) error {
-	return Send(p.conn, "seek", seconds, "relative")
+	return Send(p.conn, "seek", seconds, "absolute")
 }
 
 func (p *Player) AddVolume(delta float64) error {
@@ -74,6 +74,10 @@ func Start(socketPath string) (*exec.Cmd, net.Conn, error) {
 	cmd := exec.Command("mpv",
 		"--idle",
 		"--no-video",
+		"--keep-open=no",
+		"--cache=yes",
+		"--demuxer-readahead-secs=5",
+		"--ytdl-format=bestaudio/best",
 		"--input-ipc-server="+socketPath,
 	)
 	if err := cmd.Start(); err != nil {

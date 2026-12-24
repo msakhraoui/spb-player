@@ -7,10 +7,11 @@ import (
 )
 
 type Event struct {
-	Event  string          `json:"event"`
-	Reason string          `json:"reason,omitempty"`
-	Name   string          `json:"name,omitempty"`
-	Data   json.RawMessage `json:"data,omitempty"`
+	Event           string          `json:"event"`
+	Reason          string          `json:"reason,omitempty"`
+	Name            string          `json:"name,omitempty"`
+	Data            json.RawMessage `json:"data,omitempty"`
+	PlaylistEntryID int             `json:"playlist_entry_id,omitempty"`
 }
 
 func Events(conn net.Conn) <-chan Event {
