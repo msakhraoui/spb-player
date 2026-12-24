@@ -1,0 +1,15 @@
+# build outputs
+/spb
+/spb.exe
+dist/
+
+# local learning notes
+.vibe-wise/
+
+# test artifacts
+*.test
+*.out
+coverage.*
+
+# temp
+/tmp/
