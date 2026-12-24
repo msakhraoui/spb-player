@@ -1,33 +1,34 @@
 # spb-player
 
-A terminal music player for YouTube Music in Go — search, browse playlists, play through `mpv`, follow synced lyrics, and import Spotify playlists.
+A fast terminal music player for YouTube Music written in Go — browse your playlists, search, play through `mpv`, follow synced lyrics, manage playlists, and import public Spotify playlists without any login.
 
-Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea) and [Lip Gloss](https://github.com/charmbracelet/lipgloss) for the TUI, with `mpv` as the audio backend over its JSON IPC socket.
+Built with [Bubble Tea v2](https://github.com/charmbracelet/bubbletea) and [Lip Gloss v2](https://github.com/charmbracelet/lipgloss), using `mpv` as the audio backend over its JSON IPC socket.
 
 ---
 
 ## Features
 
-- **Three-pane TUI** — Playlists · Tracks/Search · Queue/Lyrics
-- **YouTube Music search** — search songs directly from the TUI with `/`
-- **Playlist browsing** — reads your YouTube Music library using browser cookies
-- **Browser auth** — picks up cookies from Firefox / LibreWolf automatically, no manual copy-paste
-- **mpv backend** — idle `mpv` process controlled via Unix socket IPC, with property observation (`pause`, `time-pos`, `duration`)
-- **Queue control** — play, pause, next, previous, jump to track, auto-advance on track end
-- **Synced lyrics** — fetched from [LRCLIB](https://lrclib.net), highlight and auto-scroll with playback
-- **Progress bar** — current position, duration, and play/pause indicator above the footer
-- **Spotify playlist import** — matches Spotify tracks to YouTube Music and creates a private playlist
-- **Pure Go SQLite** — reads browser cookie databases with `modernc.org/sqlite` (no CGO)
-- **Persistent auth refresh** — refreshes rotating YouTube cookies from the browser when needed
+- **Three-pane TUI** — Playlists · Tracks / Search · Queue / Lyrics
+- **Fast `mpv` playback** — persistent idle `mpv` process controlled via Unix socket IPC, with `pause`, `time-pos`, and `duration` observation
+- **Playlist management** — browse YouTube Music playlists, open tracks, create playlists, add a track to any playlist (`a`), and delete playlists (`d` or right-click)
+- **Spotify import without login** — import any public Spotify playlist into a private YouTube Music playlist (`spb import <link>`)
+- **YouTube Music search** — search directly from the TUI with `/` and play top results
+- **Synced lyrics** — fetched from [LRCLIB](https://lrclib.net), sanitized against terminal escape sequences, highlighted and auto-scrolled with playback
+- **Bottom control bar** — centered progress bar with shuffle indicator on the left and repeat mode (`off` / `all` / `one`) on the right
+- **Shuffle & Repeat** — `s` toggles shuffle; `r` cycles repeat off → all → one
+- **Mouse support** — click tracks/playlists/queue items, toggle headers, click bottom controls and seek on the progress bar, scroll wheel, right-click playlist to delete
+- **Browser cookie auth** — reads YouTube cookies automatically from Firefox / LibreWolf (`cookies.sqlite` via pure-Go `modernc.org/sqlite`), with manual paste fallback
+- **Session restore** — remembers the last opened playlist and selected track in `state.json` without auto-playing on launch
+- **Neovim-inspired dark theme** — charcoal background with coral-red accents, soft text hierarchy, and aligned columns
 
 ---
 
 ## Requirements
 
-- **Go 1.21+** (to build from source)
+- **Go 1.21+** (when building from source)
 - **[mpv](https://mpv.io/)** — audio playback backend
-- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — required by mpv to resolve YouTube streams
-- A logged-in **YouTube Music** session in Firefox or LibreWolf (or a cookie header)
+- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — required by `mpv` to resolve YouTube streams
+- A logged-in **YouTube Music** session in Firefox or LibreWolf (or a saved cookie file)
 
 Install dependencies:
 
@@ -43,6 +44,10 @@ sudo dnf install mpv yt-dlp
 
 # macOS
 brew install mpv yt-dlp
+
+# Windows (PowerShell)
+winget install mpv
+winget install yt-dlp
 ```
 
 ---
@@ -55,11 +60,6 @@ brew install mpv yt-dlp
 git clone https://github.com/msakhraoui/spb-player
 cd spb-player
 go build -o spb ./cmd/spb
-```
-
-Move `spb` anywhere on your `PATH`:
-
-```bash
 mkdir -p ~/.local/bin
 mv spb ~/.local/bin/
 ```
@@ -70,15 +70,27 @@ Or with `go install`:
 go install github.com/msakhraoui/spb-player/cmd/spb@latest
 ```
 
-### Installer script (Linux / macOS)
+### Installer scripts
 
-Once a release is published:
+**Linux / macOS:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/msakhraoui/spb-player/main/install.sh | sh
 ```
 
-Installs to `~/.local/bin/spb` by default. Override with `INSTALL_DIR=...`.
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/msakhraoui/spb-player/main/install.ps1 | iex
+```
+
+Or from a downloaded copy if execution policy blocks `irm | iex`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Installs to `~/.local/bin/spb` on Unix and `%LOCALAPPDATA%\Programs\spb\spb.exe` on Windows. Override with `INSTALL_DIR` if needed.
 
 ---
 
@@ -92,13 +104,13 @@ Make sure you are logged into [music.youtube.com](https://music.youtube.com) in 
 spb auth
 ```
 
-`spb` reads the cookie from your browser's SQLite database and saves it to:
+`spb` extracts the YouTube Music cookie from your browser's SQLite database and saves it to:
 
 ```text
 ~/.config/spb-player/cookie
 ```
 
-If no browser cookie is found, it asks you to paste a `Cookie` header value and stores it with `0600` permissions.
+If no browser cookie is found, it asks you to paste a `Cookie` header value and stores it with `0600` permissions. If a valid cookie already exists, launching `spb` will **not** overwrite it.
 
 ### 2. Launch
 
@@ -106,74 +118,77 @@ If no browser cookie is found, it asks you to paste a `Cookie` header value and 
 spb
 ```
 
-Starts the empty TUI with your playlists loaded in the left pane and `mpv` idle in the background.
+Starts the TUI with your playlists loaded, idle `mpv` in the background, and your last playlist restored (without auto-playing).
 
-Or search straight away from the CLI:
+Or search straight from the CLI:
 
 ```bash
 spb "daft punk"
 ```
 
-### 3. Navigate
+### 3. Controls
 
 | Key | Action |
 | --- | --- |
 | `ctrl+k` | Focus Playlists pane |
 | `ctrl+j` | Focus Tracks / Search pane |
 | `j` / `k` or `↓` / `↑` | Move selection |
-| `Enter` | Open playlist / play selected track |
+| `Enter` | Open playlist / play selected track / confirm popup |
 | `/` | Search YouTube Music |
-| `Esc` | Clear search / close results |
-| `p` | Pause / resume |
+| `space` / `p` | Pause / resume |
 | `n` | Next track |
 | `b` | Previous track |
-| `r` | Toggle repeat: Off / All / One |
+| `s` | Toggle shuffle |
+| `r` | Cycle repeat: off → all → one |
+| `a` | Add pointed track to playlist (popup) |
+| `d` | Delete selected playlist (Playlists pane, with confirmation) |
 | `tab` | Switch right pane between Queue and Lyrics |
+| `esc` | Close search / popup / clear results |
 | `q` / `ctrl+c` | Quit |
 
-Opening a playlist loads its tracks into the middle pane and replaces the queue, without starting playback until you press `Enter` on a track.
+**Mouse:**
+
+- Click a playlist → open its tracks (does not auto-play)
+- Click a track → replace queue and play it
+- Click a queue item → jump and play
+- Click `Queue` / `Lyrics` header → toggle right pane
+- Click `[shuffle]`, play/pause icon, progress bar (seeks), `[repeat]` on the bottom bar
+- Right-click a playlist → delete confirmation popup
+- Scroll wheel over any pane scrolls it
 
 ---
 
-## Spotify playlist import
+## Spotify playlist import (no Spotify login)
 
-`spb import` converts a Spotify playlist into a private YouTube Music playlist.
-
-### One-time Spotify setup (PKCE)
-
-1. Create an app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard).
-2. Add redirect URI: `http://127.0.0.1:8888/callback`
-3. Run:
+`spb import` converts any **public** Spotify playlist into a private YouTube Music playlist. **No Spotify account or login is required.**
 
 ```bash
-spb auth spotify
+spb import "https://open.spotify.com/playlist/3nX9SSgDkypYidi4lgYP5O"
 ```
 
-Paste your **Client ID** (no secret required for PKCE) and authorize in the browser. The token is saved to `~/.config/spb-player/spotify_token.json`.
+How it works:
 
-### Import
-
-```bash
-spb import "https://open.spotify.com/playlist/..."
-```
-
-What it does:
-
-1. Reads the Spotify playlist title and tracks (handles pagination).
-2. Searches YouTube Music for each track and picks the closest duration match.
-3. Skips weak matches (more than 15 seconds off) and reports them as misses.
-4. Creates a private YouTube Music playlist and adds matched tracks in order.
-5. Prints the playlist URL and any missed tracks.
+1. Reads the public playlist via Spotify's embed page (`__NEXT_DATA__`) and anonymous API pagination (`/tracks` or `/items`) — no credentials.
+2. Searches YouTube Music for each track (paced with backoff/retries to avoid rate limits).
+3. Matches candidates by normalized title, artist, and closest duration (within 15s). Titles/artists are normalized for accents, punctuation, parentheses, and `feat.` suffixes.
+4. Skips weak matches and lists them as misses.
+5. Creates a private YouTube Music playlist (using your saved YT Music cookie) and adds matched video IDs in original order.
 
 Example output:
 
 ```text
-12/80 matched...
+98/100 matched...
 Playlist: https://music.youtube.com/playlist?list=PL...
 Missed (2):
-  - Some Track — Some Artist (3:21): no close duration match
-Done: 78/80 matched
+  - Je ne sais pas — Joyce Jonathan (3:37): ...
+  - Iris — The Goo Goo Dolls (4:49): ...
+Done: 98/100 matched
 ```
+
+Notes:
+
+- The playlist must be **public** (not secret/private) and contain normal tracks (local files and podcast episodes are skipped).
+- Import writes to YouTube Music, so your YT Music cookie must be valid (`spb auth`).
 
 ---
 
@@ -182,7 +197,7 @@ Done: 78/80 matched
 | Path | Purpose |
 | --- | --- |
 | `~/.config/spb-player/cookie` | YouTube Music cookie header (`0600`) |
-| `~/.config/spb-player/spotify_token.json` | Spotify PKCE token (`0600`) |
+| `~/.config/spb-player/state.json` | Last opened playlist and selected track |
 | `/tmp/spb-<pid>.sock` | Temporary `mpv` IPC socket |
 
 Environment overrides:
@@ -192,10 +207,9 @@ Environment overrides:
 | `SPB_CONFIG_DIR` | Override config directory |
 | `SPB_COOKIE_FILE` | Override cookie file path |
 | `SPB_GOOG_AUTHUSER` | Google account index (`0`, `1`, `2`, ...) |
-| `SPB_GOOG_PAGEID` | Brand account page ID (when needed) |
+| `SPB_GOOG_PAGEID` | Brand account page ID (if using a brand account) |
 | `SPB_YT_API_KEY` | Override InnerTube API key |
-| `SPB_SPOTIFY_CLIENT_ID` | Spotify app client ID |
-| `SPB_SPOTIFY_REDIRECT_URI` | Spotify PKCE redirect URI |
+| `SPB_INSTALL_DIR` / `INSTALL_DIR` | Override install directory in scripts |
 
 ---
 
@@ -205,14 +219,16 @@ Environment overrides:
 spb-player/
 ├── cmd/spb/                 # CLI entrypoint (TUI, auth, import)
 ├── internal/
-│   ├── player/              # mpv spawn, IPC socket, event stream
-│   ├── queue/               # queue state and navigation
-│   ├── tui/                 # Bubble Tea model, views, keymap
-│   ├── ytmusic/             # InnerTube search, parsing, playlists, auth
-│   ├── spotify/             # PKCE login and playlist API
+│   ├── player/              # mpv spawn, IPC socket, observe, event stream
+│   ├── queue/               # queue state, navigation, replace/jump
+│   ├── tui/                 # Bubble Tea model, views, styles, key/mouse/popups
+│   ├── ytmusic/             # InnerTube search, playlists, parsing, browser auth
+│   ├── spotify/             # Public playlist fetch (embed + anonymous API)
 │   ├── importer/            # Spotify → YouTube Music matcher and uploader
-│   └── lyrics/              # LRCLIB fetch and LRC parser
-├── install.sh
+│   ├── lyrics/              # LRCLIB fetch, LRC parser, escape-sequence sanitizer
+│   └── state/               # Last-playlist session persistence
+├── install.sh               # Linux / macOS installer
+├── install.ps1              # Windows installer
 ├── go.mod
 └── README.md
 ```
@@ -228,16 +244,17 @@ go run ./cmd/spb
 
 Tests cover:
 
-- `ytmusic`: search parser, playlist parsing, continuation tokens, cookie hashing
+- `ytmusic`: search parser, playlist parsing, continuation tokens, cookie hashing, playlist durations (`fixedColumns`)
 - `queue`: ordering, boundaries, replace/jump
 - `tui`: fake player wiring, pause key, auto-advance on `end-file`
-- `lyrics`: LRC parser
-- `spotify`: playlist ID parsing
+- `lyrics`: LRC parser and ANSI/control character sanitization
+- `spotify`: playlist URL/URI/ID parsing
 
 ---
 
-## Notes
+## Notes & troubleshooting
 
-- `spb` is a work in progress. MPRIS, Last.fm, Discord Rich Presence, session resume, and offline cache are not implemented yet.
-- Your `~/.config/mpv/mpv.conf` affects `mpv` behavior; if tracks fail to advance, check custom `idle`, `keep-open`, or `loop` settings.
-- If YouTube Music library endpoints return empty results, sign in to `music.youtube.com` in Firefox/LibreWolf again so the rotating cookie (`__Secure-*PSIDTS`) can refresh.
+- `spb` is a work in progress. MPRIS, Last.fm, Discord Rich Presence, and offline audio caching are not implemented yet.
+- `~/.config/mpv/mpv.conf` affects `mpv` behavior; if tracks fail to advance, check custom `idle`, `keep-open`, or `loop` settings. `spb` passes `--idle`, `--no-video`, `--keep-open=no`, `--cache=yes`, `--demuxer-readahead-secs=5`, and `--ytdl-format=bestaudio/best`.
+- If playlists disappear, sign in to `music.youtube.com` in Firefox/LibreWolf again and run `spb auth` so the rotating `__Secure-*PSIDTS` cookie can refresh.
+- If `spb import` reports `403 Forbidden` or timeouts, YouTube Music is rate-limiting anonymous searches; search retries use exponential backoff and imports pause between tracks.
