@@ -1,42 +1,32 @@
 package spotify
 
 import (
-	"bufio"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	accountsBase       = "https://accounts.spotify.com"
-	apiBase            = "https://api.spotify.com/v1"
-	defaultRedirectURI = "http://127.0.0.1:8888/callback"
-	scopes             = "playlist-read-private playlist-read-collaborative"
+	embedBaseURL      = "https://open.spotify.com/embed/playlist/"
+	openBaseURL       = "https://open.spotify.com/playlist/"
+	openHomeURL       = "https://open.spotify.com/"
+	webPlayerTokenURL = "https://open.spotify.com/get_access_token?reason=transport&productType=web_player"
+	partnerAPIBase    = "https://api-partner.spotify.com/pathfinder/v1/query"
+	apiBase           = "https://api.spotify.com/v1"
+	spotifyUA         = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 )
 
 var spotifyHTTPClient = &http.Client{Timeout: 30 * time.Second}
-
-type Token struct {
-	ClientID     string    `json:"client_id"`
-	RedirectURI  string    `json:"redirect_uri"`
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token"`
-	Expiry       time.Time `json:"expiry"`
-}
 
 type Track struct {
 	Title    string
@@ -62,63 +52,6 @@ func configDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(base, "spb-player"), nil
-}
-
-func tokenPath() (string, error) {
-	dir, err := configDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "spotify_token.json"), nil
-}
-
-func loadToken() (*Token, error) {
-	path, err := tokenPath()
-	if err != nil {
-		return nil, err
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var t Token
-	if err := json.Unmarshal(b, &t); err != nil {
-		return nil, err
-	}
-	return &t, nil
-}
-
-func saveToken(t *Token) error {
-	path, err := tokenPath()
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(t, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Chmod(path, 0o600)
-}
-
-// HasToken reports whether a saved Spotify token exists.
-func HasToken() bool {
-	tok, err := loadToken()
-	if err != nil {
-		return false
-	}
-	if tok.AccessToken == "" && tok.RefreshToken == "" {
-		return false
-	}
-	if tok.RefreshToken != "" {
-		return true
-	}
-	return !tok.Expiry.IsZero() && time.Now().Before(tok.Expiry)
 }
 
 // ParsePlaylistID extracts a playlist ID from a Spotify URL, URI, or raw ID.
@@ -171,384 +104,724 @@ func validID(s string) bool {
 	return true
 }
 
-func randomURLSafe(n int) (string, error) {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
+type pqCandidate struct {
+	Op   string
+	Hash string
+}
+
+type pqCache struct {
+	Candidates []pqCandidate `json:"candidates"`
+	SavedAt    int64         `json:"saved_at"`
+}
+
+var (
+	pqMu       sync.Mutex
+	pqMemCache []pqCandidate
+)
+
+func pqCachePath() (string, error) {
+	dir, err := configDir()
+	if err != nil {
 		return "", err
 	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
+	return filepath.Join(dir, "spotify_pq.json"), nil
 }
 
-func codeChallenge(verifier string) string {
-	sum := sha256.Sum256([]byte(verifier))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
+func loadPQCandidates() []pqCandidate {
+	pqMu.Lock()
+	if len(pqMemCache) > 0 {
+		c := append([]pqCandidate(nil), pqMemCache...)
+		pqMu.Unlock()
+		return c
+	}
+	pqMu.Unlock()
+
+	p, err := pqCachePath()
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var cache pqCache
+	if json.Unmarshal(b, &cache) != nil {
+		return nil
+	}
+	if time.Since(time.Unix(cache.SavedAt, 0)) > 7*24*time.Hour {
+		return nil
+	}
+	pqMu.Lock()
+	pqMemCache = append([]pqCandidate(nil), cache.Candidates...)
+	pqMu.Unlock()
+	return cache.Candidates
 }
 
-// Login runs the Authorization Code with PKCE flow and saves the token.
-func Login(ctx context.Context, in *bufio.Reader, out io.Writer) error {
-	tok, _ := loadToken()
-	clientID := ""
-	redirectURI := ""
-	if tok != nil {
-		clientID = tok.ClientID
-		redirectURI = tok.RedirectURI
+func savePQCandidates(cands []pqCandidate) {
+	if len(cands) == 0 {
+		return
 	}
-	if clientID == "" {
-		clientID = os.Getenv("SPB_SPOTIFY_CLIENT_ID")
-	}
-	if redirectURI == "" {
-		redirectURI = os.Getenv("SPB_SPOTIFY_REDIRECT_URI")
-	}
-	if redirectURI == "" {
-		redirectURI = defaultRedirectURI
-	}
+	pqMu.Lock()
+	pqMemCache = append([]pqCandidate(nil), cands...)
+	pqMu.Unlock()
 
-	if clientID == "" {
-		fmt.Fprint(out, "Spotify Client ID: ")
-		line, err := in.ReadString('\n')
-		if err != nil && len(strings.TrimSpace(line)) == 0 {
-			return fmt.Errorf("read client id: %w", err)
-		}
-		clientID = strings.TrimSpace(line)
-	}
-	if clientID == "" {
-		return errors.New("spotify client ID is required")
-	}
-
-	verifier, err := randomURLSafe(64)
+	p, err := pqCachePath()
 	if err != nil {
-		return err
+		return
 	}
-	state, err := randomURLSafe(16)
-	if err != nil {
-		return err
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	b, err := json.MarshalIndent(pqCache{
+		Candidates: cands,
+		SavedAt:    time.Now().Unix(),
+	}, "", "  ")
+	if err == nil {
+		_ = os.WriteFile(p, append(b, '\n'), 0o600)
 	}
-
-	q := url.Values{}
-	q.Set("client_id", clientID)
-	q.Set("response_type", "code")
-	q.Set("redirect_uri", redirectURI)
-	q.Set("state", state)
-	q.Set("scope", scopes)
-	q.Set("code_challenge_method", "S256")
-	q.Set("code_challenge", codeChallenge(verifier))
-	authURL := accountsBase + "/authorize?" + q.Encode()
-
-	u, err := url.Parse(redirectURI)
-	if err != nil {
-		return fmt.Errorf("parse redirect uri: %w", err)
-	}
-	listenAddr := u.Host
-	if listenAddr == "" {
-		listenAddr = "127.0.0.1:8888"
-	}
-	callbackPath := u.Path
-	if callbackPath == "" {
-		callbackPath = "/"
-	}
-
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", listenAddr, err)
-	}
-
-	codeCh := make(chan string, 1)
-	errCh := make(chan error, 1)
-	mux := http.NewServeMux()
-	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
-		qq := r.URL.Query()
-		if e := qq.Get("error"); e != "" {
-			http.Error(w, "Spotify login failed: "+e, http.StatusBadRequest)
-			select {
-			case errCh <- fmt.Errorf("spotify auth error: %s", e):
-			default:
-			}
-			return
-		}
-		if qq.Get("state") != state {
-			http.Error(w, "state mismatch", http.StatusBadRequest)
-			select {
-			case errCh <- errors.New("spotify auth state mismatch"):
-			default:
-			}
-			return
-		}
-		code := qq.Get("code")
-		if code == "" {
-			http.Error(w, "missing code", http.StatusBadRequest)
-			select {
-			case errCh <- errors.New("spotify auth: missing code"):
-			default:
-			}
-			return
-		}
-		fmt.Fprintln(w, "Spotify login complete. You can close this window.")
-		select {
-		case codeCh <- code:
-		default:
-		}
-	})
-
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	defer srv.Close()
-
-	fmt.Fprintf(out, "Register this Redirect URI in your Spotify app: %s\n", redirectURI)
-	fmt.Fprintf(out, "Open this URL to authorize Spotify:\n%s\n\nWaiting for callback...\n", authURL)
-	openBrowser(authURL)
-
-	timer := time.NewTimer(5 * time.Minute)
-	defer timer.Stop()
-
-	var code string
-	select {
-	case code = <-codeCh:
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return errors.New("timed out waiting for spotify authorization")
-	}
-
-	newTok, err := exchangeCode(ctx, clientID, redirectURI, code, verifier)
-	if err != nil {
-		return err
-	}
-	newTok.ClientID = clientID
-	newTok.RedirectURI = redirectURI
-	if err := saveToken(newTok); err != nil {
-		return err
-	}
-	fmt.Fprintln(out, "Spotify login saved.")
-	return nil
 }
 
-func exchangeCode(ctx context.Context, clientID, redirectURI, code, verifier string) (*Token, error) {
-	form := url.Values{}
-	form.Set("grant_type", "authorization_code")
-	form.Set("code", code)
-	form.Set("redirect_uri", redirectURI)
-	form.Set("client_id", clientID)
-	form.Set("code_verifier", verifier)
+var (
+	nextDataRe  = regexp.MustCompile(`(?s)<script id="__NEXT_DATA__" type="application/json">(.*?)</script>`)
+	scriptSrcRe = regexp.MustCompile(`(?:src|href)="([^"]+\.js[^"]*)"`)
+	hashRe      = regexp.MustCompile(`["']?sha256Hash["']?\s*[:=]\s*["']([0-9a-f]{64})["']`)
+)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, accountsBase+"/api/token", strings.NewReader(form.Encode()))
+// FetchPlaylist fetches a public Spotify playlist without any login.
+// Uses embed for <100 tracks and Pathfinder GraphQL for 100+ tracks.
+func FetchPlaylist(ctx context.Context, link string) (string, []Track, error) {
+	id, err := ParsePlaylistID(link)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	embedTitle, embedTracks, embedErr := fetchEmbed(ctx, id)
+
+	// If embed returned fewer than 100 tracks, it's the whole playlist.
+	if embedErr == nil && len(embedTracks) > 0 && len(embedTracks) < 100 {
+		return embedTitle, embedTracks, nil
+	}
+
+	// Large playlist: try Pathfinder GraphQL pagination (loads all tracks past 100).
+	if title, tracks, perr := fetchPathfinderPlaylist(ctx, id); perr == nil && len(tracks) > 0 {
+		if len(tracks) >= len(embedTracks) {
+			if title == "" {
+				title = embedTitle
+			}
+			return title, tracks, nil
+		}
+	}
+
+	// Fallback: anonymous Web API pagination.
+	if tok, terr := fetchAnonymousToken(ctx, webPlayerTokenURL); terr == nil {
+		apiTitle, apiTracks, aerr := fetchAPI(ctx, id, tok)
+		if aerr == nil && len(apiTracks) > len(embedTracks) {
+			if apiTitle != "" {
+				embedTitle = apiTitle
+			}
+			return embedTitle, apiTracks, nil
+		}
+	}
+
+	if embedErr != nil {
+		return "", nil, fmt.Errorf("spotify fetch: %v", embedErr)
+	}
+	if len(embedTracks) == 0 {
+		return embedTitle, nil, errors.New("spotify: no tracks found")
+	}
+	return embedTitle, embedTracks, nil
+}
+
+func fetchPathfinderPlaylist(ctx context.Context, id string) (string, []Track, error) {
+	token, err := fetchAnonymousToken(ctx, webPlayerTokenURL)
+	if err != nil {
+		return "", nil, err
+	}
+
+	tryCandidate := func(c pqCandidate) (string, []Track, int, bool) {
+		body, status, err := doPathfinder(ctx, token, c.Op, c.Hash, id, 0, 100)
+		if err != nil || status != http.StatusOK {
+			return "", nil, 0, false
+		}
+		title, tracks, total, err := parsePathfinder(body)
+		if err != nil || len(tracks) == 0 {
+			return "", nil, 0, false
+		}
+		return title, tracks, total, true
+	}
+
+	cands := loadPQCandidates()
+	var winner pqCandidate
+	var title string
+	var firstTracks []Track
+	var total int
+	found := false
+
+	for _, c := range cands {
+		if t, tr, tot, ok := tryCandidate(c); ok {
+			winner = c
+			title = t
+			firstTracks = tr
+			total = tot
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		discovered := discoverPQCandidates(ctx)
+		for _, c := range discovered {
+			if t, tr, tot, ok := tryCandidate(c); ok {
+				winner = c
+				title = t
+				firstTracks = tr
+				total = tot
+				found = true
+				savePQCandidates([]pqCandidate{c})
+				break
+			}
+		}
+	}
+
+	if !found {
+		return "", nil, errors.New("pathfinder: no working persisted query")
+	}
+
+	all := append([]Track(nil), firstTracks...)
+	if total > 0 && len(all) >= total {
+		return title, all, nil
+	}
+	if len(firstTracks) < 100 {
+		return title, all, nil
+	}
+
+	offset := 100
+	for offset < 20000 {
+		if total > 0 && offset >= total {
+			break
+		}
+		body, status, err := doPathfinder(ctx, token, winner.Op, winner.Hash, id, offset, 100)
+		if err != nil || status != http.StatusOK {
+			break
+		}
+		_, pageTracks, pageTotal, err := parsePathfinder(body)
+		if err != nil || len(pageTracks) == 0 {
+			break
+		}
+		if pageTotal > 0 {
+			total = pageTotal
+		}
+		all = append(all, pageTracks...)
+		if total > 0 && len(all) >= total {
+			break
+		}
+		if len(pageTracks) < 100 {
+			break
+		}
+		offset += 100
+	}
+	return title, all, nil
+}
+
+func doPathfinder(ctx context.Context, token, op, hash, playlistID string, offset, limit int) ([]byte, int, error) {
+	variables := fmt.Sprintf(`{"uri":"spotify:playlist:%s","offset":%d,"limit":%d}`, playlistID, offset, limit)
+	extensions := fmt.Sprintf(`{"persistedQuery":{"version":1,"sha256Hash":"%s"}}`, hash)
+	u := partnerAPIBase + "?operationName=" + url.QueryEscape(op) +
+		"&variables=" + url.QueryEscape(variables) +
+		"&extensions=" + url.QueryEscape(extensions)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", spotifyUA)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("app-platform", "WebPlayer")
+	req.Header.Set("Origin", "https://open.spotify.com")
+	req.Header.Set("Referer", "https://open.spotify.com/")
 
 	resp, err := spotifyHTTPClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("spotify token exchange: %s: %s", resp.Status, spotifySnippet(b))
+		return b, resp.StatusCode, fmt.Errorf("pathfinder: %s", resp.Status)
 	}
-
-	var tr struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int    `json:"expires_in"`
-	}
-	if err := json.Unmarshal(b, &tr); err != nil {
-		return nil, err
-	}
-	if tr.AccessToken == "" {
-		return nil, errors.New("spotify token exchange: no access_token")
-	}
-	return &Token{
-		AccessToken:  tr.AccessToken,
-		RefreshToken: tr.RefreshToken,
-		Expiry:       time.Now().Add(time.Duration(tr.ExpiresIn) * time.Second),
-	}, nil
+	return b, resp.StatusCode, nil
 }
 
-func refreshAccessToken(ctx context.Context, tok *Token) error {
-	if tok.RefreshToken == "" {
-		return errors.New("no refresh token; run `spb auth spotify`")
+func parsePathfinder(data []byte) (title string, tracks []Track, total int, err error) {
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return "", nil, 0, err
 	}
-	form := url.Values{}
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", tok.RefreshToken)
-	form.Set("client_id", tok.ClientID)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, accountsBase+"/api/token", strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
+	var playlist map[string]any
+	var walk func(any)
+	walk = func(v any) {
+		if playlist != nil {
+			return
+		}
+		switch x := v.(type) {
+		case map[string]any:
+			if p, ok := x["playlistV2"].(map[string]any); ok {
+				playlist = p
+				return
+			}
+			if p, ok := x["playlist"].(map[string]any); ok {
+				if _, ok := p["content"]; ok {
+					playlist = p
+					return
+				}
+				if _, ok := p["tracks"]; ok {
+					playlist = p
+					return
+				}
+			}
+			for _, val := range x {
+				walk(val)
+			}
+		case []any:
+			for _, val := range x {
+				walk(val)
+			}
+		}
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	walk(root)
+	if playlist == nil {
+		return "", nil, 0, errors.New("pathfinder: no playlist in response")
+	}
+	if n, ok := playlist["name"].(string); ok {
+		title = n
+	}
+	content := playlist["content"]
+	if content == nil {
+		content = playlist["tracks"]
+	}
+	cm, ok := content.(map[string]any)
+	if !ok {
+		return title, nil, 0, errors.New("pathfinder: no content")
+	}
+	if tc, ok := cm["totalCount"].(float64); ok {
+		total = int(tc)
+	}
+
+	items, _ := cm["items"].([]any)
+	for _, it := range items {
+		im, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		tr := im
+		if sub, ok := im["item"].(map[string]any); ok {
+			tr = sub
+		} else if sub, ok := im["track"].(map[string]any); ok {
+			tr = sub
+		}
+		if tr == nil {
+			continue
+		}
+		if tn, ok := tr["__typename"].(string); ok && strings.EqualFold(tn, "Episode") {
+			continue
+		}
+		name, _ := tr["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		durMS := 0
+		if td, ok := tr["trackDuration"].(map[string]any); ok {
+			if v, ok := td["totalMilliseconds"].(float64); ok {
+				durMS = int(v)
+			}
+		} else if d, ok := tr["duration"].(map[string]any); ok {
+			if v, ok := d["totalMilliseconds"].(float64); ok {
+				durMS = int(v)
+			}
+		} else if v, ok := tr["duration_ms"].(float64); ok {
+			durMS = int(v)
+		}
+		if durMS <= 0 {
+			continue
+		}
+		var artists []string
+		if am, ok := tr["artists"].(map[string]any); ok {
+			if aitems, ok := am["items"].([]any); ok {
+				for _, ai := range aitems {
+					aim, ok := ai.(map[string]any)
+					if !ok {
+						continue
+					}
+					if prof, ok := aim["profile"].(map[string]any); ok {
+						if an, ok := prof["name"].(string); ok && an != "" {
+							artists = append(artists, an)
+							continue
+						}
+					}
+					if an, ok := aim["name"].(string); ok && an != "" {
+						artists = append(artists, an)
+					}
+				}
+			}
+		} else if alist, ok := tr["artists"].([]any); ok {
+			for _, ai := range alist {
+				if aim, ok := ai.(map[string]any); ok {
+					if an, ok := aim["name"].(string); ok && an != "" {
+						artists = append(artists, an)
+					}
+				}
+			}
+		}
+		tracks = append(tracks, Track{
+			Title:    name,
+			Artists:  artists,
+			Duration: time.Duration(durMS) * time.Millisecond,
+		})
+	}
+	return title, tracks, total, nil
+}
+
+func discoverPQCandidates(ctx context.Context) []pqCandidate {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, openHomeURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", spotifyUA)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	resp, err := spotifyHTTPClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	html, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+
+	var candidates []pqCandidate
+	seenCand := map[string]bool{}
+	var genericHashes []string
+	seenHash := map[string]bool{}
+
+	scanBody := func(b []byte) {
+		matches := hashRe.FindAllSubmatchIndex(b, -1)
+		for _, m := range matches {
+			if len(m) < 4 {
+				continue
+			}
+			hash := string(b[m[2]:m[3]])
+			start := m[0] - 600
+			if start < 0 {
+				start = 0
+			}
+			end := m[1] + 600
+			if end > len(b) {
+				end = len(b)
+			}
+			window := string(b[start:end])
+			for _, op := range []string{"fetchPlaylist", "playlistV2", "queryPlaylist"} {
+				if strings.Contains(window, op) {
+					key := op + ":" + hash
+					if !seenCand[key] {
+						seenCand[key] = true
+						candidates = append(candidates, pqCandidate{Op: op, Hash: hash})
+					}
+				}
+			}
+			if !seenHash[hash] && len(genericHashes) < 16 {
+				seenHash[hash] = true
+				genericHashes = append(genericHashes, hash)
+			}
+		}
+	}
+
+	scanBody(html)
+
+	if len(candidates) == 0 {
+		var urls []string
+		seenURL := map[string]bool{}
+		for _, m := range scriptSrcRe.FindAllSubmatch(html, -1) {
+			if len(m) != 2 {
+				continue
+			}
+			u := string(m[1])
+			if strings.HasPrefix(u, "/") {
+				u = "https://open.spotify.com" + u
+			}
+			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				continue
+			}
+			low := strings.ToLower(u)
+			if strings.Contains(low, "web-player") || strings.Contains(low, "vendor") || strings.Contains(low, "xpui") || strings.Contains(low, ".js") {
+				if !seenURL[u] {
+					seenURL[u] = true
+					urls = append(urls, u)
+				}
+			}
+		}
+		if len(urls) > 12 {
+			urls = urls[:12]
+		}
+
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		sem := make(chan struct{}, 6)
+		for _, u := range urls {
+			wg.Add(1)
+			go func(u string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				r, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+				if err != nil {
+					return
+				}
+				r.Header.Set("User-Agent", spotifyUA)
+				resp, err := spotifyHTTPClient.Do(r)
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					return
+				}
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 12<<20))
+				mu.Lock()
+				scanBody(body)
+				mu.Unlock()
+			}(u)
+		}
+		wg.Wait()
+	}
+
+	for _, h := range genericHashes {
+		for _, op := range []string{"fetchPlaylist", "playlistV2"} {
+			key := op + ":" + h
+			if !seenCand[key] {
+				seenCand[key] = true
+				candidates = append(candidates, pqCandidate{Op: op, Hash: h})
+			}
+		}
+	}
+	return candidates
+}
+
+func fetchEmbed(ctx context.Context, id string) (title string, tracks []Track, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, embedBaseURL+id, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("User-Agent", spotifyUA)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	req.Header.Set("Referer", openBaseURL+id)
 
 	resp, err := spotifyHTTPClient.Do(req)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("spotify token refresh: %s: %s", resp.Status, spotifySnippet(b))
+		return "", nil, fmt.Errorf("spotify embed: %s", resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return "", nil, err
 	}
 
+	m := nextDataRe.FindSubmatch(b)
+	if len(m) != 2 {
+		return "", nil, errors.New("spotify embed: __NEXT_DATA__ not found")
+	}
+
+	var root any
+	if err := json.Unmarshal(m[1], &root); err != nil {
+		return "", nil, err
+	}
+
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if tl, ok := x["trackList"].([]any); ok && len(tl) > 0 && len(tracks) == 0 {
+				if n, ok := x["name"].(string); ok && n != "" && title == "" {
+					title = n
+				} else if n, ok := x["title"].(string); ok && n != "" && title == "" {
+					title = n
+				}
+				for _, item := range tl {
+					if tr, ok := parseEmbedTrack(item); ok {
+						tracks = append(tracks, tr)
+					}
+				}
+			}
+			for _, val := range x {
+				walk(val)
+			}
+		case []any:
+			for _, val := range x {
+				walk(val)
+			}
+		}
+	}
+	walk(root)
+
+	if len(tracks) == 0 {
+		return title, nil, errors.New("spotify embed: no tracks found")
+	}
+	return title, tracks, nil
+}
+
+func parseEmbedTrack(raw any) (Track, bool) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return Track{}, false
+	}
+	title, _ := m["title"].(string)
+	if title == "" {
+		title, _ = m["name"].(string)
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return Track{}, false
+	}
+
+	subtitle, _ := m["subtitle"].(string)
+	var artists []string
+	for _, a := range strings.Split(subtitle, ",") {
+		a = strings.TrimSpace(a)
+		if a != "" {
+			artists = append(artists, a)
+		}
+	}
+
+	durMS := 0
+	if d, ok := m["duration"].(float64); ok {
+		durMS = int(d)
+	} else if d, ok := m["duration_ms"].(float64); ok {
+		durMS = int(d)
+	}
+	if durMS <= 0 {
+		return Track{}, false
+	}
+
+	return Track{
+		Title:    title,
+		Artists:  artists,
+		Duration: time.Duration(durMS) * time.Millisecond,
+	}, true
+}
+
+func fetchAnonymousToken(ctx context.Context, endpoint string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", spotifyUA)
+	req.Header.Set("Referer", "https://open.spotify.com/")
+	req.Header.Set("Origin", "https://open.spotify.com")
+
+	resp, err := spotifyHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("spotify token: %s", resp.Status)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
 	var tr struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int    `json:"expires_in"`
+		AccessToken string `json:"accessToken"`
 	}
 	if err := json.Unmarshal(b, &tr); err != nil {
-		return err
+		return "", err
 	}
 	if tr.AccessToken == "" {
-		return errors.New("spotify token refresh: no access_token")
+		return "", errors.New("spotify token: empty accessToken")
 	}
-	tok.AccessToken = tr.AccessToken
-	if tr.RefreshToken != "" {
-		tok.RefreshToken = tr.RefreshToken
-	}
-	tok.Expiry = time.Now().Add(time.Duration(tr.ExpiresIn) * time.Second)
-	return saveToken(tok)
+	return tr.AccessToken, nil
 }
 
-func ensureAccessToken(ctx context.Context, force bool) (*Token, error) {
-	tok, err := loadToken()
-	if err != nil {
-		return nil, fmt.Errorf("spotify not logged in (run `spb auth spotify`): %w", err)
-	}
-	needRefresh := force || tok.AccessToken == "" ||
-		(tok.RefreshToken != "" && !tok.Expiry.IsZero() && time.Now().Add(30*time.Second).After(tok.Expiry))
-	if needRefresh {
-		if tok.RefreshToken == "" {
-			return nil, errors.New("spotify token expired and no refresh token; run `spb auth spotify`")
+type apiPage struct {
+	Next  string `json:"next"`
+	Total int    `json:"total"`
+	Items []struct {
+		Track *struct {
+			Name       string `json:"name"`
+			Type       string `json:"type"`
+			DurationMS int    `json:"duration_ms"`
+			Artists    []struct {
+				Name string `json:"name"`
+			} `json:"artists"`
+		} `json:"track"`
+		Item *struct {
+			Name       string `json:"name"`
+			Type       string `json:"type"`
+			DurationMS int    `json:"duration_ms"`
+			Artists    []struct {
+				Name string `json:"name"`
+			} `json:"artists"`
+		} `json:"item"`
+	} `json:"items"`
+}
+
+func fetchAPI(ctx context.Context, id, token string) (string, []Track, error) {
+	title := ""
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase+"/playlists/"+url.PathEscape(id)+"?fields=name", nil)
+	if err == nil {
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("User-Agent", spotifyUA)
+		if resp, err := spotifyHTTPClient.Do(req); err == nil {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var r struct {
+					Name string `json:"name"`
+				}
+				if json.Unmarshal(b, &r) == nil {
+					title = r.Name
+				}
+			}
 		}
-		if err := refreshAccessToken(ctx, tok); err != nil {
-			return nil, err
-		}
 	}
-	return tok, nil
-}
 
-func openBrowser(u string) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", u)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
-	default:
-		cmd = exec.Command("xdg-open", u)
-	}
-	_ = cmd.Start()
-}
+	offset := 0
+	endpoint := "/items"
+	next := apiBase + "/playlists/" + url.PathEscape(id) + "/items?limit=100&offset=0"
+	total := 0
+	var out []Track
 
-func spotifySnippet(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) > 300 {
-		s = s[:300] + "…"
-	}
-	return s
-}
-
-type Client struct {
-	HTTP *http.Client
-}
-
-func NewClient() *Client {
-	return &Client{HTTP: spotifyHTTPClient}
-}
-
-func (c *Client) doGet(ctx context.Context, u string) ([]byte, int, error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		tok, err := ensureAccessToken(ctx, attempt == 1)
+	for next != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, next, nil)
 		if err != nil {
-			return nil, 0, err
+			return title, out, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("User-Agent", spotifyUA)
+		resp, err := spotifyHTTPClient.Do(req)
 		if err != nil {
-			return nil, 0, err
-		}
-		req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-		req.Header.Set("User-Agent", "spb-player/0.1")
-
-		resp, err := c.HTTP.Do(req)
-		if err != nil {
-			return nil, 0, err
+			if len(out) > 0 {
+				break
+			}
+			return title, out, err
 		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 		resp.Body.Close()
 
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
-			continue
-		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return b, resp.StatusCode, fmt.Errorf("spotify GET %s: %s: %s", u, resp.Status, spotifySnippet(b))
-		}
-		return b, resp.StatusCode, nil
-	}
-	return nil, 0, errors.New("spotify request failed")
-}
-
-// Title returns the Spotify playlist title.
-func (c *Client) Title(ctx context.Context, playlistID string) (string, error) {
-	u := apiBase + "/playlists/" + url.PathEscape(playlistID) + "?fields=name"
-	b, _, err := c.doGet(ctx, u)
-	if err != nil {
-		return "", err
-	}
-	var r struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(b, &r); err != nil {
-		return "", err
-	}
-	return r.Name, nil
-}
-
-type playlistPage struct {
-	Next  string         `json:"next"`
-	Items []playlistItem `json:"items"`
-}
-
-type playlistItem struct {
-	Track *rawTrack `json:"track"`
-	Item  *rawTrack `json:"item"`
-}
-
-type rawTrack struct {
-	Name       string `json:"name"`
-	Type       string `json:"type"`
-	DurationMS int    `json:"duration_ms"`
-	IsLocal    bool   `json:"is_local"`
-	Artists    []struct {
-		Name string `json:"name"`
-	} `json:"artists"`
-}
-
-// Tracks returns playlist tracks in order, following pagination.
-func (c *Client) Tracks(ctx context.Context, playlistID string) ([]Track, error) {
-	if playlistID == "" {
-		return nil, errors.New("empty spotify playlist id")
-	}
-
-	next := apiBase + "/playlists/" + url.PathEscape(playlistID) + "/items?limit=100&offset=0"
-	fallbackTried := false
-	var out []Track
-
-	for next != "" {
-		b, status, err := c.doGet(ctx, next)
-		if err != nil {
-			if status == http.StatusNotFound && !fallbackTried {
-				fallbackTried = true
-				next = apiBase + "/playlists/" + url.PathEscape(playlistID) + "/tracks?limit=100&offset=0"
-				continue
+			if len(out) > 0 {
+				break
 			}
-			return nil, err
+			return title, out, fmt.Errorf("spotify api: %s", resp.Status)
 		}
 
-		var page playlistPage
+		var page apiPage
 		if err := json.Unmarshal(b, &page); err != nil {
-			return nil, fmt.Errorf("decode spotify playlist page: %w", err)
+			if len(out) > 0 {
+				break
+			}
+			return title, out, err
 		}
 
 		for _, it := range page.Items {
@@ -556,16 +829,12 @@ func (c *Client) Tracks(ctx context.Context, playlistID string) ([]Track, error)
 			if raw == nil {
 				raw = it.Track
 			}
-			if raw == nil || raw.IsLocal || raw.Name == "" {
+			if raw == nil || raw.Name == "" || raw.DurationMS <= 0 {
 				continue
 			}
 			if raw.Type != "" && raw.Type != "track" {
 				continue
 			}
-			if raw.DurationMS <= 0 {
-				continue
-			}
-
 			artists := make([]string, 0, len(raw.Artists))
 			for _, a := range raw.Artists {
 				if a.Name != "" {
@@ -579,7 +848,18 @@ func (c *Client) Tracks(ctx context.Context, playlistID string) ([]Track, error)
 			})
 		}
 
-		next = page.Next
+		if page.Total > 0 {
+			total = page.Total
+		}
+		offset += len(page.Items)
+
+		if page.Next != "" {
+			next = page.Next
+		} else if len(page.Items) == 100 && (total == 0 || offset < total) {
+			next = apiBase + "/playlists/" + url.PathEscape(id) + endpoint + fmt.Sprintf("?limit=100&offset=%d", offset)
+		} else {
+			next = ""
+		}
 	}
-	return out, nil
+	return title, out, nil
 }
