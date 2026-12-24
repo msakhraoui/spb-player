@@ -27,3 +27,11 @@ func TestParseLRC(t *testing.T) {
 		t.Errorf("line 2 = %+v", lines[2])
 	}
 }
+
+func TestSanitizeTextStripsANSIAndControl(t *testing.T) {
+	in := "\x1b[31mHello\x1b[0m\x07 world\x1b]0;title\x07"
+	got := sanitizeText(in)
+	if got != "Hello world" {
+		t.Fatalf("sanitizeText = %q, want %q", got, "Hello world")
+	}
+}

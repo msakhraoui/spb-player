@@ -24,9 +24,28 @@ type Lyrics struct {
 	Plain  string
 }
 
-var lrcLineRe = regexp.MustCompile(`^\[(\d+):(\d+(?:\.\d+)?)\](.*)$`)
+var (
+	lrcLineRe = regexp.MustCompile(`^\[(\d+):(\d+(?:\.\d+)?)\](.*)$`)
+	ansiRe    = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+	ctrlRe    = regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]`)
+)
 
-// ParseLRC parses "[mm:ss.xx] text" lines and sorts them by time.
+func sanitizeText(s string) string {
+	s = ansiRe.ReplaceAllString(s, "")
+	s = ctrlRe.ReplaceAllString(s, "")
+	return s
+}
+
+func sanitizePlain(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = sanitizeText(lines[i])
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ParseLRC parses "[mm:ss.xx] text" lines, strips control/ANSI sequences,
+// drops metadata tags and empty lines, and sorts by timestamp.
 func ParseLRC(s string) []Line {
 	var lines []Line
 	for _, raw := range strings.Split(s, "\n") {
@@ -36,7 +55,7 @@ func ParseLRC(s string) []Line {
 		}
 		min, _ := strconv.Atoi(m[1])
 		sec, _ := strconv.ParseFloat(m[2], 64)
-		text := strings.TrimSpace(m[3])
+		text := sanitizeText(strings.TrimSpace(m[3]))
 		if text == "" {
 			continue
 		}
@@ -77,7 +96,7 @@ func Fetch(ctx context.Context, title, artist string) (*Lyrics, error) {
 		return nil, fmt.Errorf("lrclib: %s", resp.Status)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -91,13 +110,13 @@ func Fetch(ctx context.Context, title, artist string) (*Lyrics, error) {
 		if r.SyncedLyrics != "" {
 			return &Lyrics{
 				Synced: ParseLRC(r.SyncedLyrics),
-				Plain:  r.PlainLyrics,
+				Plain:  sanitizePlain(r.PlainLyrics),
 			}, nil
 		}
 	}
 	for _, r := range results {
 		if r.PlainLyrics != "" {
-			return &Lyrics{Plain: r.PlainLyrics}, nil
+			return &Lyrics{Plain: sanitizePlain(r.PlainLyrics)}, nil
 		}
 	}
 	return &Lyrics{}, nil
