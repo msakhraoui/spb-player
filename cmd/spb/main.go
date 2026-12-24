@@ -15,7 +15,6 @@ import (
 	"github.com/msakhraoui/spb-player/internal/importer"
 	"github.com/msakhraoui/spb-player/internal/player"
 	"github.com/msakhraoui/spb-player/internal/queue"
-	"github.com/msakhraoui/spb-player/internal/spotify"
 	"github.com/msakhraoui/spb-player/internal/tui"
 	"github.com/msakhraoui/spb-player/internal/ytmusic"
 )
@@ -39,19 +38,21 @@ func main() {
 	}
 }
 
-func runAuth(args []string) {
-	in := bufio.NewReader(os.Stdin)
-
-	if len(args) > 0 && args[0] == "spotify" {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
-		if err := spotify.Login(ctx, in, os.Stdout); err != nil {
-			log.Fatal(err)
-		}
+// ensureCookie loads a cookie from the browser only if no valid saved cookie
+// exists yet, so a manually pasted cookie is never clobbered on launch/import.
+func ensureCookie() {
+	if _, err := ytmusic.LoadCookie(); err == nil {
 		return
 	}
+	if cookie, err := ytmusic.BrowserCookie(); err == nil {
+		_ = ytmusic.SaveCookie(cookie)
+	}
+}
 
+func runAuth(args []string) {
+	in := bufio.NewReader(os.Stdin)
 	saved := false
+
 	if len(args) > 0 {
 		b, err := os.ReadFile(args[0])
 		if err != nil {
@@ -64,7 +65,7 @@ func runAuth(args []string) {
 	} else {
 		if cookie, err := ytmusic.BrowserCookie(); err == nil {
 			if err := ytmusic.SaveCookie(cookie); err == nil {
-				fmt.Println("Saved YouTube Music cookie from Firefox")
+				fmt.Println("Saved YouTube Music cookie from browser")
 				saved = true
 			}
 		}
@@ -86,24 +87,10 @@ func runAuth(args []string) {
 			fmt.Printf("Saved YouTube Music cookie to %s\n", path)
 		}
 	}
-
-	if !spotify.HasToken() {
-		fmt.Fprint(os.Stdout, "Also log in to Spotify for `spb import`? [y/N]: ")
-		ans, _ := in.ReadString('\n')
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ans)), "y") {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-			defer cancel()
-			if err := spotify.Login(ctx, in, os.Stdout); err != nil {
-				log.Print(err)
-			}
-		}
-	}
 }
 
 func runImport(link string) {
-	if cookie, err := ytmusic.BrowserCookie(); err == nil {
-		_ = ytmusic.SaveCookie(cookie)
-	}
+	ensureCookie()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
@@ -130,10 +117,7 @@ func runImport(link string) {
 }
 
 func runTUI(query string) {
-	// Pull fresh PSIDTS from Firefox/LibreWolf when available.
-	if cookie, err := ytmusic.BrowserCookie(); err == nil {
-		_ = ytmusic.SaveCookie(cookie)
-	}
+	ensureCookie()
 
 	sock := filepath.Join(os.TempDir(), fmt.Sprintf("spb-%d.sock", os.Getpid()))
 	p, err := player.New(sock)
@@ -160,13 +144,8 @@ func runTUI(query string) {
 		} else if len(tracks) == 0 {
 			log.Printf("no results for %q", query)
 		} else {
+			// tui.Init() loads the first track into mpv.
 			q.Add(tracks...)
-			if t, ok := q.Current(); ok {
-				if err := p.Load(t.URL()); err != nil {
-					log.Print(err)
-					return
-				}
-			}
 		}
 	}
 
