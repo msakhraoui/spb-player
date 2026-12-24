@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/msakhraoui/spb-player/internal/lyrics"
 	"github.com/msakhraoui/spb-player/internal/player"
 	"github.com/msakhraoui/spb-player/internal/queue"
+	"github.com/msakhraoui/spb-player/internal/state"
 	"github.com/msakhraoui/spb-player/internal/ytmusic"
 )
 
@@ -21,10 +23,13 @@ import (
 type Player interface {
 	Load(url string) error
 	TogglePause() error
+	Seek(seconds float64) error
 	Events() <-chan player.Event
 }
 
 type mpvEventMsg player.Event
+
+type retryMsg struct{}
 
 type searchMsg struct {
 	query  string
@@ -50,6 +55,25 @@ type playlistTracksMsg struct {
 	err      error
 }
 
+type playlistCreatedMsg struct {
+	title      string
+	playlistID string
+	err        error
+	addedTrack *ytmusic.Track
+}
+
+type playlistDeletedMsg struct {
+	browseID string
+	title    string
+	err      error
+}
+
+type trackAddedMsg struct {
+	playlistTitle string
+	videoID       string
+	err           error
+}
+
 type paneMode int
 
 const (
@@ -64,12 +88,6 @@ const (
 	focusPlaylists
 )
 
-const paneGutter = 3 // " │ "
-
-type paneRow struct {
-	text  string
-	owner int
-}
 type repeatMode int
 
 const (
@@ -78,13 +96,39 @@ const (
 	repeatOne
 )
 
+type popupMode int
+
+const (
+	popupNone popupMode = iota
+	popupAddToPlaylist
+	popupCreatePlaylist
+	popupConfirmDelete
+)
+
+const paneGutter = 3 // " │ "
+
+type paneRow struct {
+	text  string
+	owner int
+}
+
+type progressLayout struct {
+	startX       int
+	shuffleStart int
+	shuffleEnd   int
+	playX        int
+	barStartX    int
+	barEndX      int
+	repeatStart  int
+	repeatEnd    int
+}
+
 type Model struct {
 	p       Player
 	q       *queue.Queue
 	events  <-chan player.Event
 	input   textinput.Model
 	spinner spinner.Model
-	repeat  repeatMode
 
 	results     []ytmusic.Track
 	selected    int
@@ -100,9 +144,11 @@ type Model struct {
 	playlistsLoading bool
 	playlistsErr     error
 
-	activePlaylist  string
-	playlistLoading bool
-	playlistErr     error
+	activePlaylist      string
+	activePlaylistTitle string
+	playlistLoading     bool
+	playlistErr         error
+	pendingTrackID      string
 
 	focus focusPane
 
@@ -118,18 +164,40 @@ type Model struct {
 	paused        bool
 	timePos       float64
 	duration      float64
+	repeat        repeatMode
+	shuffle       bool
+
+	currentEntryID int
+	switching      bool
+	retryCount     int
+	loadErr        string
+
+	popup         popupMode
+	popupSelected int
+	popupInput    textinput.Model
+	popupTrack    ytmusic.Track
+	popupPlaylist ytmusic.Playlist
+	popupLoading  bool
+	popupErr      string
+	status        string
 }
 
 func New(p Player, q *queue.Queue) Model {
 	ti := textinput.New()
-	ti.Placeholder = "search..."
-	ti.SetWidth(40)
+	ti.Placeholder = "search youtube music..."
+	ti.SetWidth(32)
+
+	pi := textinput.New()
+	pi.Placeholder = "new playlist name..."
+	pi.SetWidth(32)
+	pi.CharLimit = 120
 
 	m := Model{
 		p:                p,
 		q:                q,
 		events:           p.Events(),
 		input:            ti,
+		popupInput:       pi,
 		spinner:          spinner.New(),
 		width:            80,
 		height:           24,
@@ -138,6 +206,17 @@ func New(p Player, q *queue.Queue) Model {
 	}
 	if _, ok := q.Current(); ok {
 		m.lyricsLoading = true
+		m.switching = true
+		m.results = q.Tracks()
+		m.middleTitle = "Tracks"
+	} else {
+		if st := state.Load(); st.PlaylistID != "" {
+			m.activePlaylist = st.PlaylistID
+			m.activePlaylistTitle = st.PlaylistTitle
+			m.middleTitle = "Playlist: " + st.PlaylistTitle
+			m.playlistLoading = true
+			m.pendingTrackID = st.TrackVideoID
+		}
 	}
 	return m
 }
@@ -188,15 +267,53 @@ func playlistTracksCmd(browseID, title string) tea.Cmd {
 	}
 }
 
+func createPlaylistCmd(title string, track *ytmusic.Track) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		var ids []string
+		if track != nil && track.VideoID != "" {
+			ids = []string{track.VideoID}
+		}
+		id, err := ytmusic.CreatePlaylist(ctx, title, ids)
+		return playlistCreatedMsg{title: title, playlistID: id, err: err, addedTrack: track}
+	}
+}
+
+func deletePlaylistCmd(browseID, title string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err := ytmusic.DeletePlaylist(ctx, browseID)
+		return playlistDeletedMsg{browseID: browseID, title: title, err: err}
+	}
+}
+
+func addToPlaylistCmd(playlistID, playlistTitle, videoID string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err := ytmusic.AddToPlaylist(ctx, playlistID, []string{videoID})
+		return trackAddedMsg{playlistTitle: playlistTitle, videoID: videoID, err: err}
+	}
+}
+
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{waitForEvent(m.events), playlistsCmd()}
 	if t, ok := m.q.Current(); ok {
+		_ = m.p.Load(t.URL())
 		cmds = append(cmds, lyricsCmd(t))
+	} else if m.activePlaylist != "" {
+		cmds = append(cmds, playlistTracksCmd(m.activePlaylist, m.activePlaylistTitle), m.spinner.Tick)
 	}
 	return tea.Batch(cmds...)
 }
 
 func (m Model) beginTrack(t ytmusic.Track) (Model, tea.Cmd) {
+	return m.beginTrackEx(t, false)
+}
+
+func (m Model) beginTrackEx(t ytmusic.Track, keepRetry bool) (Model, tea.Cmd) {
 	_ = m.p.Load(t.URL())
 	m.timePos = 0
 	m.duration = 0
@@ -204,8 +321,45 @@ func (m Model) beginTrack(t ytmusic.Track) (Model, tea.Cmd) {
 	m.lyricsErr = nil
 	m.lyricsLoading = true
 	m.lyricsOffset = 0
+	m.switching = true
+	m.loadErr = ""
+	if !keepRetry {
+		m.retryCount = 0
+	}
+	if m.activePlaylist != "" {
+		_ = state.Save(state.State{
+			PlaylistID:    m.activePlaylist,
+			PlaylistTitle: m.activePlaylistTitle,
+			TrackVideoID:  t.VideoID,
+		})
+	}
 	m.syncQueueOffset()
 	return m, lyricsCmd(t)
+}
+
+func (m Model) openPlaylist(idx int) (Model, tea.Cmd) {
+	if idx < 0 || idx >= len(m.playlists) {
+		return m, nil
+	}
+	pl := m.playlists[idx]
+	m.playlistSelected = idx
+	m.activePlaylist = pl.BrowseID
+	m.activePlaylistTitle = pl.Title
+	m.playlistLoading = true
+	m.playlistErr = nil
+	m.searchErr = nil
+	m.searching = false
+	m.lastQuery = ""
+	m.middleTitle = "Playlist: " + pl.Title
+	m.focus = focusTracks
+	return m, tea.Batch(playlistTracksCmd(pl.BrowseID, pl.Title), m.spinner.Tick)
+}
+
+func (m Model) pointedTrack() (ytmusic.Track, bool) {
+	if len(m.results) > 0 && m.selected >= 0 && m.selected < len(m.results) {
+		return m.results[m.selected], true
+	}
+	return m.q.Current()
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -215,21 +369,53 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		_, midW, _ := m.contentWidths()
 		iw := midW - 4
+		if iw > 36 {
+			iw = 36
+		}
 		if iw < 10 {
 			iw = 10
 		}
 		m.input.SetWidth(iw)
+		if m.popupInput.Width() > 36 {
+			m.popupInput.SetWidth(36)
+		} else if m.popupInput.Width() < 10 {
+			m.popupInput.SetWidth(10)
+		}
 		m.ensureVisible(m.middleVisibleRows())
 		m.syncPlaylistOffset()
 		m.syncQueueOffset()
 		m.syncLyricsOffset()
 		return m, nil
 
+	case tea.MouseClickMsg:
+		if m.popup != popupNone {
+			m.popup = popupNone
+			m.popupLoading = false
+			m.popupErr = ""
+			return m, nil
+		}
+		if msg.Button == tea.MouseLeft {
+			return m.handleMouseClick(msg.X, msg.Y)
+		}
+		if msg.Button == tea.MouseRight {
+			return m.handleMouseRightClick(msg.X, msg.Y)
+		}
+		return m, nil
+
+	case tea.MouseWheelMsg:
+		return m.handleMouseWheel(msg.X, msg.Y, msg.Button), nil
+
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
-		if m.searching || m.playlistLoading {
+		if m.searching || m.playlistLoading || m.popupLoading {
 			return m, cmd
+		}
+		return m, nil
+
+	case retryMsg:
+		if t, ok := m.q.Current(); ok {
+			return m.beginTrackEx(t, true)
 		}
 		return m, nil
 
@@ -239,12 +425,57 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.handleProperty(ev)
 			return m, waitForEvent(m.events)
 		}
-		if ev.Event == "end-file" && (ev.Reason == "eof" || ev.Reason == "error") {
-			if t, ok := m.nextTrackOnEnd(); ok {
-				next, lcmd := m.beginTrack(t)
-				return next, tea.Batch(waitForEvent(m.events), lcmd)
+		if ev.Event == "start-file" {
+			if ev.PlaylistEntryID != 0 {
+				m.currentEntryID = ev.PlaylistEntryID
 			}
-			return m, tea.Quit
+			m.switching = false
+			return m, waitForEvent(m.events)
+		}
+		if ev.Event == "file-loaded" {
+			m.retryCount = 0
+			m.loadErr = ""
+			return m, waitForEvent(m.events)
+		}
+		if ev.Event == "end-file" {
+			if ev.PlaylistEntryID != 0 && m.currentEntryID != 0 {
+				if m.switching && ev.PlaylistEntryID == m.currentEntryID {
+					return m, waitForEvent(m.events)
+				}
+				if !m.switching && ev.PlaylistEntryID != m.currentEntryID {
+					return m, waitForEvent(m.events)
+				}
+				if m.switching && ev.PlaylistEntryID != m.currentEntryID {
+					m.currentEntryID = ev.PlaylistEntryID
+					m.switching = false
+				}
+			} else if ev.PlaylistEntryID != 0 && m.switching {
+				m.currentEntryID = ev.PlaylistEntryID
+				m.switching = false
+			}
+
+			switch ev.Reason {
+			case "eof":
+				if t, ok := m.nextTrackOnEnd(); ok {
+					next, lcmd := m.beginTrack(t)
+					return next, tea.Batch(waitForEvent(m.events), lcmd)
+				}
+				m.timePos = 0
+				m.duration = 0
+				m.lyricsLoading = false
+				return m, waitForEvent(m.events)
+			case "error":
+				if m.retryCount < 2 {
+					m.retryCount++
+					return m, tea.Batch(waitForEvent(m.events), tea.Tick(600*time.Millisecond, func(time.Time) tea.Msg {
+						return retryMsg{}
+					}))
+				}
+				m.loadErr = "failed to play track — press enter to retry"
+				return m, waitForEvent(m.events)
+			default:
+				return m, waitForEvent(m.events)
+			}
 		}
 		return m, waitForEvent(m.events)
 
@@ -268,11 +499,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.playlists = msg.playlists
 		m.playlistSelected = 0
 		m.playlistOffset = 0
+		for i, pl := range m.playlists {
+			if pl.BrowseID == m.activePlaylist {
+				m.playlistSelected = i
+				break
+			}
+		}
 		m.syncPlaylistOffset()
 		return m, nil
 
 	case playlistTracksMsg:
 		if msg.browseID != m.activePlaylist {
+			return m, nil
+		}
+		if m.searching || m.lastQuery != "" {
 			return m, nil
 		}
 		m.playlistLoading = false
@@ -282,10 +522,54 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.results = msg.tracks
 		m.selected = 0
+		if m.pendingTrackID != "" {
+			for i, t := range m.results {
+				if t.VideoID == m.pendingTrackID {
+					m.selected = i
+					break
+				}
+			}
+			m.pendingTrackID = ""
+		}
 		m.offset = 0
 		m.middleTitle = "Playlist: " + msg.title
-		m.q.Replace(msg.tracks...)
+		m.activePlaylistTitle = msg.title
 		m.ensureVisible(m.middleVisibleRows())
+		return m, nil
+
+	case playlistCreatedMsg:
+		m.popupLoading = false
+		if msg.err != nil {
+			m.popupErr = msg.err.Error()
+			return m, nil
+		}
+		m.popup = popupNone
+		m.popupErr = ""
+		if msg.addedTrack != nil {
+			m.status = fmt.Sprintf("Created %q and added track", msg.title)
+		} else {
+			m.status = fmt.Sprintf("Created playlist %q", msg.title)
+		}
+		return m, playlistsCmd()
+
+	case playlistDeletedMsg:
+		if msg.err != nil {
+			m.status = "delete error: " + msg.err.Error()
+		} else {
+			m.status = fmt.Sprintf("Deleted playlist %q", msg.title)
+			if m.activePlaylist == msg.browseID {
+				m.activePlaylist = ""
+				m.activePlaylistTitle = ""
+			}
+		}
+		return m, playlistsCmd()
+
+	case trackAddedMsg:
+		if msg.err != nil {
+			m.status = "add error: " + msg.err.Error()
+		} else {
+			m.status = fmt.Sprintf("Added to %s", msg.playlistTitle)
+		}
 		return m, nil
 
 	case lyricsMsg:
@@ -305,6 +589,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 
+		if m.popup != popupNone {
+			return m.handlePopupKey(msg)
+		}
+
 		if m.input.Focused() {
 			switch msg.String() {
 			case "enter":
@@ -318,6 +606,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.searching = true
 				m.searchErr = nil
 				m.playlistErr = nil
+				m.activePlaylist = ""
+				m.activePlaylistTitle = ""
+				m.playlistLoading = false
 				m.results = nil
 				m.selected = 0
 				m.offset = 0
@@ -326,6 +617,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			case "esc":
 				m.input.Blur()
+				m.searching = false
+				m.lastQuery = ""
+				m.searchErr = nil
 				m.ensureVisible(m.middleVisibleRows())
 				return m, nil
 			}
@@ -367,21 +661,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncLyricsOffset()
 			return m, nil
 
-		case "p":
+		case "p", " ", "space":
 			_ = m.p.TogglePause()
-
-		case "n":
-			if t, ok := m.q.Next(); ok {
-				next, cmd := m.beginTrack(t)
-				return next, cmd
-			}
 			return m, nil
 
-		case "b":
-			if t, ok := m.q.Prev(); ok {
-				next, cmd := m.beginTrack(t)
-				return next, cmd
-			}
+		case "s":
+			m.shuffle = !m.shuffle
 			return m, nil
 
 		case "r":
@@ -392,6 +677,49 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.repeat = repeatOne
 			default:
 				m.repeat = repeatOff
+			}
+			return m, nil
+
+		case "a":
+			if tr, ok := m.pointedTrack(); ok {
+				m.popup = popupAddToPlaylist
+				m.popupSelected = 0
+				m.popupTrack = tr
+				m.popupErr = ""
+				m.popupLoading = false
+				return m, nil
+			}
+			return m, nil
+
+		case "d":
+			if m.focus == focusPlaylists && len(m.playlists) > 0 {
+				if m.playlistSelected >= 0 && m.playlistSelected < len(m.playlists) {
+					m.popup = popupConfirmDelete
+					m.popupPlaylist = m.playlists[m.playlistSelected]
+					m.popupErr = ""
+					return m, nil
+				}
+			}
+			return m, nil
+
+		case "n":
+			var t ytmusic.Track
+			var ok bool
+			if m.shuffle {
+				t, ok = m.randomTrack()
+			} else {
+				t, ok = m.q.Next()
+			}
+			if ok {
+				next, cmd := m.beginTrack(t)
+				return next, cmd
+			}
+			return m, nil
+
+		case "b":
+			if t, ok := m.q.Prev(); ok {
+				next, cmd := m.beginTrack(t)
+				return next, cmd
 			}
 			return m, nil
 
@@ -421,19 +749,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "enter":
 			if m.focus == focusPlaylists && m.playlistsVisible() {
-				if len(m.playlists) > 0 {
-					pl := m.playlists[m.playlistSelected]
-					m.activePlaylist = pl.BrowseID
-					m.playlistLoading = true
-					m.playlistErr = nil
-					m.searchErr = nil
-					m.searching = false
-					m.lastQuery = ""
-					m.middleTitle = "Playlist: " + pl.Title
-					m.focus = focusTracks
-					return m, tea.Batch(playlistTracksCmd(pl.BrowseID, pl.Title), m.spinner.Tick)
-				}
-			} else if len(m.results) > 0 {
+				return m.openPlaylist(m.playlistSelected)
+			}
+			if len(m.results) > 0 {
 				m.q.Replace(m.results...)
 				if t, ok := m.q.JumpTo(m.selected); ok {
 					next, cmd := m.beginTrack(t)
@@ -444,18 +762,322 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "esc":
 			if m.focus == focusTracks {
+				m.searching = false
 				m.results = nil
 				m.selected = 0
 				m.offset = 0
 				m.searchErr = nil
 				m.playlistErr = nil
+				m.loadErr = ""
 				m.lastQuery = ""
 				m.middleTitle = ""
+				m.status = ""
 			}
 			return m, nil
 		}
 	}
 	return m, nil
+}
+
+func (m Model) handlePopupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	if key == "esc" {
+		m.popup = popupNone
+		m.popupErr = ""
+		m.popupInput.Blur()
+		return m, nil
+	}
+
+	switch m.popup {
+	case popupAddToPlaylist:
+		total := 1 + len(m.playlists)
+		switch key {
+		case "j", "down":
+			if m.popupSelected < total-1 {
+				m.popupSelected++
+			}
+			return m, nil
+		case "k", "up":
+			if m.popupSelected > 0 {
+				m.popupSelected--
+			}
+			return m, nil
+		case "enter":
+			if m.popupSelected == 0 {
+				m.popup = popupCreatePlaylist
+				m.popupInput.SetValue("")
+				m.popupInput.Focus()
+				m.popupErr = ""
+				return m, m.popupInput.Focus()
+			}
+			idx := m.popupSelected - 1
+			if idx >= 0 && idx < len(m.playlists) {
+				pl := m.playlists[idx]
+				tr := m.popupTrack
+				m.popup = popupNone
+				m.popupErr = ""
+				if tr.VideoID == "" {
+					return m, nil
+				}
+				return m, addToPlaylistCmd(pl.BrowseID, pl.Title, tr.VideoID)
+			}
+		}
+
+	case popupCreatePlaylist:
+		if key == "enter" {
+			title := strings.TrimSpace(m.popupInput.Value())
+			if title == "" {
+				m.popupErr = "playlist name cannot be empty"
+				return m, nil
+			}
+			m.popupLoading = true
+			m.popupErr = ""
+			m.popupInput.Blur()
+			tr := m.popupTrack
+			return m, tea.Batch(createPlaylistCmd(title, &tr), m.spinner.Tick)
+		}
+		var cmd tea.Cmd
+		m.popupInput, cmd = m.popupInput.Update(msg)
+		return m, cmd
+
+	case popupConfirmDelete:
+		switch key {
+		case "y", "Y", "enter":
+			pl := m.popupPlaylist
+			m.popup = popupNone
+			m.popupErr = ""
+			return m, deletePlaylistCmd(pl.BrowseID, pl.Title)
+		case "n", "N":
+			m.popup = popupNone
+			m.popupErr = ""
+			return m, nil
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handleMouseRightClick(x, y int) (tea.Model, tea.Cmd) {
+	headerH := lipgloss.Height(m.headerView())
+	bodyH := m.bodyHeight()
+	relY := y - headerH
+	if relY <= 0 || relY >= bodyH {
+		return m, nil
+	}
+	leftW, _, _ := m.contentWidths()
+	if leftW <= 0 || x >= leftW {
+		return m, nil
+	}
+	row := relY - 1
+	idx := m.playlistOffset + row
+	if idx >= 0 && idx < len(m.playlists) {
+		m.playlistSelected = idx
+		m.popup = popupConfirmDelete
+		m.popupPlaylist = m.playlists[idx]
+		m.popupErr = ""
+	}
+	return m, nil
+}
+
+func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
+	headerH := lipgloss.Height(m.headerView())
+	bodyH := m.bodyHeight()
+	searchH := lipgloss.Height(m.searchView())
+	popupH := 0
+	if m.popup != popupNone {
+		popupH = lipgloss.Height(m.popupView())
+	}
+	progressStartY := headerH + bodyH + popupH + searchH
+
+	if y == progressStartY {
+		pl := m.progressLayout(m.screenWidth())
+		switch {
+		case x >= pl.shuffleStart && x < pl.shuffleEnd:
+			m.shuffle = !m.shuffle
+			return m, nil
+		case x == pl.playX:
+			_ = m.p.TogglePause()
+			return m, nil
+		case x >= pl.barStartX && x < pl.barEndX && m.duration > 0:
+			barW := pl.barEndX - pl.barStartX
+			if barW > 0 {
+				ratio := float64(x-pl.barStartX) / float64(barW)
+				if ratio < 0 {
+					ratio = 0
+				}
+				if ratio > 1 {
+					ratio = 1
+				}
+				_ = m.p.Seek(ratio * m.duration)
+			}
+			return m, nil
+		case x >= pl.repeatStart && x < pl.repeatEnd:
+			switch m.repeat {
+			case repeatOff:
+				m.repeat = repeatAll
+			case repeatAll:
+				m.repeat = repeatOne
+			default:
+				m.repeat = repeatOff
+			}
+			return m, nil
+		}
+		return m, nil
+	}
+
+	if y < headerH || y >= headerH+bodyH {
+		return m, nil
+	}
+	relY := y - headerH
+	leftW, midW, rightW := m.contentWidths()
+	midStart := leftW
+	if leftW > 0 {
+		midStart = leftW + paneGutter
+	}
+	midEnd := midStart + midW
+	rightStart := midEnd
+	if rightW > 0 {
+		rightStart = midEnd + paneGutter
+	}
+
+	if relY == 0 {
+		switch {
+		case leftW > 0 && x < leftW:
+			m.focus = focusPlaylists
+		case x >= rightStart && rightW > 0:
+			if m.pane == paneQueue {
+				m.pane = paneLyrics
+			} else {
+				m.pane = paneQueue
+			}
+			m.syncQueueOffset()
+			m.syncLyricsOffset()
+		default:
+			m.focus = focusTracks
+		}
+		return m, nil
+	}
+
+	row := relY - 1
+	switch {
+	case leftW > 0 && x < leftW:
+		idx := m.playlistOffset + row
+		if idx >= 0 && idx < len(m.playlists) {
+			return m.openPlaylist(idx)
+		}
+
+	case x >= midStart && x < midEnd:
+		idx := m.offset + row
+		if idx >= 0 && idx < len(m.results) {
+			m.focus = focusTracks
+			m.selected = idx
+			m.ensureVisible(m.middleVisibleRows())
+			m.q.Replace(m.results...)
+			if t, ok := m.q.JumpTo(idx); ok {
+				next, cmd := m.beginTrack(t)
+				return next, cmd
+			}
+		}
+
+	case rightW > 0 && x >= rightStart:
+		if m.pane == paneQueue {
+			rows := m.queueRows(rightW)
+			vIdx := m.queueOffset + row
+			if vIdx >= 0 && vIdx < len(rows) {
+				owner := rows[vIdx].owner
+				if owner >= 0 {
+					if t, ok := m.q.JumpTo(owner); ok {
+						next, cmd := m.beginTrack(t)
+						return next, cmd
+					}
+				}
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handleMouseWheel(x, y int, button tea.MouseButton) Model {
+	headerH := lipgloss.Height(m.headerView())
+	relY := y - headerH
+	if relY < 0 || relY >= m.bodyHeight() {
+		return m
+	}
+
+	delta := 1
+	if button == tea.MouseWheelUp {
+		delta = -1
+	}
+
+	leftW, midW, rightW := m.contentWidths()
+	midStart := leftW
+	if leftW > 0 {
+		midStart = leftW + paneGutter
+	}
+	midEnd := midStart + midW
+	rightStart := midEnd + paneGutter
+
+	switch {
+	case leftW > 0 && x < leftW:
+		m.focus = focusPlaylists
+		m.playlistSelected = clamp(m.playlistSelected+delta, 0, maxInt(0, len(m.playlists)-1))
+		m.syncPlaylistOffset()
+
+	case x >= midStart && x < midEnd:
+		m.focus = focusTracks
+		m.selected = clamp(m.selected+delta, 0, maxInt(0, len(m.results)-1))
+		m.ensureVisible(m.middleVisibleRows())
+
+	case rightW > 0 && x >= rightStart:
+		if m.pane == paneQueue {
+			rows := m.queueRows(rightW)
+			maxOff := maxInt(0, len(rows)-1)
+			m.queueOffset = clamp(m.queueOffset+delta, 0, maxOff)
+		} else {
+			rows := m.lyricsRows(rightW)
+			maxOff := maxInt(0, len(rows)-1)
+			m.lyricsOffset = clamp(m.lyricsOffset+delta, 0, maxOff)
+		}
+	}
+	return m
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (m Model) nextTrackOnEnd() (ytmusic.Track, bool) {
+	if m.repeat == repeatOne {
+		return m.q.Current()
+	}
+	if m.shuffle {
+		return m.randomTrack()
+	}
+	if m.repeat == repeatAll {
+		if t, ok := m.q.Next(); ok {
+			return t, true
+		}
+		return m.q.JumpTo(0)
+	}
+	return m.q.Next()
+}
+
+func (m Model) randomTrack() (ytmusic.Track, bool) {
+	tracks := m.q.Tracks()
+	if len(tracks) == 0 {
+		return ytmusic.Track{}, false
+	}
+	if len(tracks) == 1 {
+		return m.q.Current()
+	}
+	cur := m.q.Pos()
+	idx := rand.Intn(len(tracks))
+	if idx == cur {
+		idx = (idx + 1) % len(tracks)
+	}
+	return m.q.JumpTo(idx)
 }
 
 func (m *Model) handleProperty(ev player.Event) {
@@ -484,18 +1106,101 @@ func (m *Model) handleProperty(ev player.Event) {
 
 func (m Model) View() tea.View {
 	header := m.headerView()
+	bodyH := m.bodyHeight()
+	body := m.bodyView(bodyH)
+	popup := m.popupView()
+	search := m.searchView()
 	progress := m.progressView()
 	footer := m.footerView()
 
-	bodyH := m.screenHeight() - lipgloss.Height(header) - lipgloss.Height(progress) - lipgloss.Height(footer)
-	if bodyH < 1 {
-		bodyH = 1
+	parts := []string{header, body}
+	if popup != "" {
+		parts = append(parts, popup)
 	}
-	body := m.bodyView(bodyH)
+	if search != "" {
+		parts = append(parts, search)
+	}
+	parts = append(parts, progress, footer)
 
-	v := tea.NewView(lipgloss.JoinVertical(lipgloss.Left, header, body, progress, footer))
+	v := tea.NewView(lipgloss.JoinVertical(lipgloss.Left, parts...))
 	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
 	return v
+}
+
+func (m Model) popupView() string {
+	if m.popup == popupNone {
+		return ""
+	}
+	w := m.screenWidth()
+	if w > 64 {
+		w = 64
+	}
+	if w < 24 {
+		w = 24
+	}
+	innerW := w - 2
+
+	var lines []string
+	switch m.popup {
+	case popupAddToPlaylist:
+		lines = append(lines, accentStyle.Bold(true).Render(truncate("Add to playlist: "+m.popupTrack.Title, innerW)))
+		lines = append(lines, "")
+		opts := make([]string, 0, 1+len(m.playlists))
+		opts = append(opts, "+ Create new playlist")
+		for _, pl := range m.playlists {
+			opts = append(opts, pl.Title)
+		}
+		maxVisible := 8
+		start := 0
+		if m.popupSelected >= maxVisible {
+			start = m.popupSelected - maxVisible + 1
+		}
+		end := start + maxVisible
+		if end > len(opts) {
+			end = len(opts)
+		}
+		for i := start; i < end; i++ {
+			label := truncate(opts[i], innerW-2)
+			if i == m.popupSelected {
+				lines = append(lines, selectedStyle.Width(innerW).Render("> "+padRight(label, innerW-2)))
+			} else {
+				lines = append(lines, baseLineStyle.Render("  "+label))
+			}
+		}
+		lines = append(lines, "")
+		lines = append(lines, dimStyle.Render("j/k move · enter select · esc cancel"))
+
+	case popupCreatePlaylist:
+		lines = append(lines, accentStyle.Bold(true).Render(truncate("New playlist for: "+m.popupTrack.Title, innerW)))
+		lines = append(lines, "")
+		lines = append(lines, m.popupInput.View())
+		lines = append(lines, "")
+		if m.popupLoading {
+			lines = append(lines, dimStyle.Render(m.spinner.View()+" creating..."))
+		} else {
+			lines = append(lines, dimStyle.Render("enter create · esc cancel"))
+		}
+
+	case popupConfirmDelete:
+		lines = append(lines, errorStyle.Bold(true).Render(truncate("Delete playlist \""+m.popupPlaylist.Title+"\"?", innerW)))
+		lines = append(lines, "")
+		lines = append(lines, dimStyle.Render("y confirm · n/esc cancel"))
+	}
+
+	if m.popupErr != "" {
+		lines = append(lines, errorStyle.Render(truncate(m.popupErr, innerW)))
+	}
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(accentColor).
+		Background(bgColor).
+		Padding(0, 1).
+		Width(w).
+		Render(strings.Join(lines, "\n"))
+
+	return lipgloss.PlaceHorizontal(m.screenWidth(), lipgloss.Center, box)
 }
 
 func (m Model) bodyView(height int) string {
@@ -530,13 +1235,13 @@ func joinPanes(panes []string, widths []int, height int) string {
 			lines = lines[:height]
 		}
 		for len(lines) < height {
-			lines = append(lines, "")
+			lines = append(lines, baseLineStyle.Width(widths[i]).Render(strings.Repeat(" ", widths[i])))
 		}
 		w := widths[i]
 		for j, l := range lines {
-			l = padRight(l, w)
+			l = padRightStyled(l, w)
 			if i < len(panes)-1 {
-				l += " " + dimStyle.Render("│") + " "
+				l += baseLineStyle.Render(" ") + dimStyle.Render("│") + baseLineStyle.Render(" ")
 			}
 			lines[j] = l
 		}
@@ -582,83 +1287,192 @@ func (m Model) playlistsVisible() bool {
 
 func (m Model) headerView() string {
 	w := m.screenWidth()
-	var b strings.Builder
-	b.WriteString(titleStyle.Render("spb"))
-	b.WriteString("\n")
-	if t, ok := m.q.Current(); ok {
-		line := fmt.Sprintf("▶ %s — %s (%s)", t.Artist, t.Title, t.Duration)
-		b.WriteString(nowPlayingStyle.Render(truncate(line, w)))
-	} else {
-		b.WriteString(dimStyle.Render("no track"))
+	lines := []string{
+		titleStyle.Width(w).Render(padRight("spb", w)),
 	}
-	return b.String()
+	if t, ok := m.q.Current(); ok {
+		marker := accentStyle.Bold(true).Render("▶ ")
+		bodyText := nowPlayingStyle.Render(truncate(fmt.Sprintf("%s — %s (%s)", t.Artist, t.Title, t.Duration), w-2))
+		plainLen := lipgloss.Width(marker) + lipgloss.Width(bodyText)
+		pad := ""
+		if plainLen < w {
+			pad = baseLineStyle.Render(strings.Repeat(" ", w-plainLen))
+		}
+		lines = append(lines, marker+bodyText+pad)
+	} else {
+		lines = append(lines, dimStyle.Width(w).Render(padRight("no track", w)))
+	}
+	if m.loadErr != "" {
+		lines = append(lines, errorStyle.Width(w).Render(padRight(truncate(m.loadErr, w), w)))
+	}
+	if m.status != "" {
+		lines = append(lines, greenStyle.Width(w).Render(padRight(truncate(m.status, w), w)))
+	}
+	return strings.Join(lines, "\n")
 }
 
-func (m Model) progressView() string {
-	icon := "▶"
+func (m Model) searchView() string {
+	if !m.input.Focused() {
+		return ""
+	}
+	w := m.screenWidth()
+	iw := w - 28
+	if iw > 36 {
+		iw = 36
+	}
+	if iw < 10 {
+		iw = 10
+	}
+	m.input.SetWidth(iw)
+	inner := accentStyle.Render("/") + baseLineStyle.Render(" ") + m.input.View() + dimStyle.Render("  enter · esc")
+	box := searchBarStyle.Render(inner)
+	boxW := lipgloss.Width(box)
+	if boxW >= w {
+		return baseLineStyle.Width(w).Render(padRight(inner, w))
+	}
+	padL := (w - boxW) / 2
+	padR := w - boxW - padL
+	return baseLineStyle.Render(strings.Repeat(" ", padL)) + box + baseLineStyle.Render(strings.Repeat(" ", padR))
+}
+
+func (m Model) progressMetrics(w int) (shufflePlain, centerPlain, repeatPlain string, barW int, icon, posStr, durStr string) {
+	icon = "▶"
 	if m.paused {
 		icon = "⏸"
 	}
-	posStr := formatTime(m.timePos)
-	durStr := formatTime(m.duration)
-	base := icon + " " + posStr + " / " + durStr
-	w := m.screenWidth()
+	posStr = formatTime(m.timePos)
+	durStr = formatTime(m.duration)
 
-	if w <= lipgloss.Width(base)+2 {
-		return truncate(base, w)
+	if m.shuffle {
+		shufflePlain = "[shuffle: on]"
+	} else {
+		shufflePlain = "[shuffle: off]"
 	}
 
-	barW := w - lipgloss.Width(base) - 1
-	if barW > 40 {
-		barW = 40
-	}
-	ratio := 0.0
-	if m.duration > 0 {
-		ratio = m.timePos / m.duration
-		if ratio < 0 {
-			ratio = 0
-		}
-		if ratio > 1 {
-			ratio = 1
-		}
-	}
-	filled := int(ratio * float64(barW))
-	if filled > barW {
-		filled = barW
-	}
-	bar := progressFilledStyle.Render(strings.Repeat("█", filled)) +
-		progressEmptyStyle.Render(strings.Repeat("░", barW-filled))
-
-	rep := ""
+	repeatLabel := "repeat: off"
 	switch m.repeat {
 	case repeatAll:
-		rep = "  [repeat all]"
+		repeatLabel = "repeat: all"
 	case repeatOne:
-		rep = "  [repeat one]"
+		repeatLabel = "repeat: one"
 	}
-	return icon + " " + bar + " " + posStr + " / " + durStr + rep
+	repeatPlain = "[" + repeatLabel + "]"
+
+	sideW := len(shufflePlain) + len(repeatPlain) + 4
+	timeW := len(icon) + 1 + len(posStr) + 3 + len(durStr)
+	availBar := w - sideW - timeW - 1
+	if availBar >= 8 {
+		barW = availBar
+		if barW > 32 {
+			barW = 32
+		}
+	} else {
+		barW = 0
+	}
+
+	if barW > 0 {
+		barPlain := strings.Repeat("░", barW)
+		centerPlain = fmt.Sprintf("%s %s %s / %s", icon, barPlain, posStr, durStr)
+	} else {
+		centerPlain = fmt.Sprintf("%s %s / %s", icon, posStr, durStr)
+	}
+	return
+}
+
+func (m Model) progressLayout(w int) progressLayout {
+	shufflePlain, centerPlain, repeatPlain, barW, _, _, _ := m.progressMetrics(w)
+	fullW := len(shufflePlain) + 2 + len(centerPlain) + 2 + len(repeatPlain)
+	startX := (w - fullW) / 2
+	if startX < 0 {
+		startX = 0
+	}
+	pl := progressLayout{
+		startX:       startX,
+		shuffleStart: startX,
+		shuffleEnd:   startX + len(shufflePlain),
+	}
+	centerStart := pl.shuffleEnd + 2
+	pl.playX = centerStart
+	pl.barStartX = centerStart + 2
+	pl.barEndX = pl.barStartX + barW
+	pl.repeatStart = centerStart + len(centerPlain) + 2
+	pl.repeatEnd = pl.repeatStart + len(repeatPlain)
+	return pl
+}
+
+func (m Model) progressView() string {
+	w := m.screenWidth()
+	shufflePlain, _, repeatPlain, barW, icon, posStr, durStr := m.progressMetrics(w)
+
+	shuffleStyled := dimStyle.Render(shufflePlain)
+	if m.shuffle {
+		shuffleStyled = accentStyle.Render(shufflePlain)
+	}
+	repeatStyled := dimStyle.Render(repeatPlain)
+	if m.repeat != repeatOff {
+		repeatStyled = accentStyle.Render(repeatPlain)
+	}
+
+	var centerParts []string
+	centerParts = append(centerParts, accentStyle.Render(icon+" "))
+	if barW > 0 {
+		ratio := 0.0
+		if m.duration > 0 {
+			ratio = m.timePos / m.duration
+			if ratio < 0 {
+				ratio = 0
+			}
+			if ratio > 1 {
+				ratio = 1
+			}
+		}
+		filled := int(ratio * float64(barW))
+		if filled > barW {
+			filled = barW
+		}
+		centerParts = append(centerParts,
+			progressFilledStyle.Render(strings.Repeat("█", filled)),
+			progressEmptyStyle.Render(strings.Repeat("░", barW-filled)),
+		)
+	}
+	centerParts = append(centerParts, baseLineStyle.Render(" "+posStr+" / "+durStr))
+	center := strings.Join(centerParts, "")
+
+	midGap := baseLineStyle.Render("  ")
+	line := shuffleStyled + midGap + center + midGap + repeatStyled
+	lineW := lipgloss.Width(line)
+	if lineW >= w {
+		plain := truncate(shufflePlain+"  "+icon+" "+posStr+" / "+durStr+"  "+repeatPlain, w)
+		return baseLineStyle.Width(w).Render(padRight(plain, w))
+	}
+	padL := (w - lineW) / 2
+	padR := w - lineW - padL
+	return baseLineStyle.Render(strings.Repeat(" ", padL)) + line + baseLineStyle.Render(strings.Repeat(" ", padR))
 }
 
 func (m Model) footerView() string {
+	w := m.screenWidth()
 	var hint string
 	switch {
+	case m.popup != popupNone:
+		hint = "popup open · esc cancel"
 	case m.input.Focused():
-		hint = "enter search · esc cancel · ctrl+c quit"
+		hint = "type query · enter search · esc close · ctrl+c quit"
 	case m.focus == focusPlaylists && m.playlistsVisible():
-		hint = "j/k select · enter open · ctrl+j tracks · tab pane · / search · r repeat · q quit"
+		hint = "j/k select · enter open · d delete · a add · ctrl+j tracks · tab pane · s shuffle · r repeat · q quit"
 	case len(m.results) > 0:
-		hint = "j/k move · enter play · esc close · ctrl+k playlists · tab pane · / search · p pause · n next · b prev · r repeat · q quit"
+		hint = "j/k move · enter play · a add to playlist · esc close · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · q quit"
 	default:
-		hint = "/ search · ctrl+k playlists · tab pane · p pause · n next · b prev · r repeat · q quit "
+		hint = "/ search · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · q quit"
 	}
-	return dimStyle.Render(truncate(hint, m.screenWidth()))
+	return dimStyle.Width(w).Render(padRight(truncate(hint, w), w))
 }
 
 func (m Model) playlistsPane(height, width int) string {
-	headerText := "Playlists"
-	header := accentStyle.Render(truncate(headerText, width))
+	headerPlain := padRight(truncate("Playlists", width), width)
+	header := accentStyle.Width(width).Render(headerPlain)
 	if m.focus != focusPlaylists {
-		header = dimStyle.Render(truncate(headerText, width))
+		header = dimStyle.Width(width).Render(headerPlain)
 	}
 	lines := []string{header}
 	remaining := height - 1
@@ -669,11 +1483,11 @@ func (m Model) playlistsPane(height, width int) string {
 	if len(m.playlists) == 0 {
 		switch {
 		case m.playlistsLoading:
-			lines = append(lines, dimStyle.Render(truncate("loading playlists...", width)))
+			lines = append(lines, dimStyle.Width(width).Render(padRight(truncate("loading playlists...", width), width)))
 		case m.playlistsErr != nil:
-			lines = append(lines, errorStyle.Render(truncate("playlists error: "+m.playlistsErr.Error(), width)))
+			lines = append(lines, errorStyle.Width(width).Render(padRight(truncate("playlists error: "+m.playlistsErr.Error(), width), width)))
 		default:
-			lines = append(lines, dimStyle.Render(truncate("no playlists", width)))
+			lines = append(lines, dimStyle.Width(width).Render(padRight(truncate("no playlists", width), width)))
 		}
 		return renderPane(lines, height, width)
 	}
@@ -692,20 +1506,26 @@ func (m Model) playlistsPane(height, width int) string {
 	for i := off; i < end; i++ {
 		pl := m.playlists[i]
 		marker := "  "
+		playing := pl.BrowseID == m.activePlaylist
 		if i == m.playlistSelected && m.focus == focusPlaylists {
 			marker = "> "
-		} else if pl.BrowseID == m.activePlaylist {
+		} else if playing {
 			marker = "♪ "
 		}
-		row := padRight(truncate(marker+pl.Title, width), width)
+		rowPlain := padRight(truncate(marker+pl.Title, width), width)
 		if i == m.playlistSelected {
 			if m.focus == focusPlaylists {
-				row = selectedStyle.Width(width).Render(row)
+				lines = append(lines, selectedStyle.Width(width).Render(rowPlain))
 			} else {
-				row = unfocusedSelectedStyle.Render(row)
+				lines = append(lines, unfocusedSelectedStyle.Width(width).Render(rowPlain))
 			}
+			continue
 		}
-		lines = append(lines, row)
+		if playing {
+			lines = append(lines, accentStyle.Bold(true).Width(width).Render(rowPlain))
+		} else {
+			lines = append(lines, baseLineStyle.Width(width).Render(rowPlain))
+		}
 	}
 	return renderPane(lines, height, width)
 }
@@ -715,35 +1535,31 @@ func (m Model) middlePane(height, width int) string {
 	if title == "" {
 		title = "Tracks"
 	}
-	header := accentStyle.Render(truncate(title, width))
+	headerPlain := padRight(truncate(title, width), width)
+	header := accentStyle.Width(width).Render(headerPlain)
 	if m.focus != focusTracks {
-		header = dimStyle.Render(truncate(title, width))
+		header = dimStyle.Width(width).Render(headerPlain)
 	}
 	lines := []string{header}
 
-	if m.input.Focused() {
-		box := inputBorderStyle.Render(m.input.View())
-		lines = append(lines, strings.Split(box, "\n")...)
-	}
-
-	remaining := height - len(lines)
+	remaining := height - 1
 	if remaining < 1 {
 		remaining = 1
 	}
 
 	switch {
 	case m.playlistLoading:
-		lines = append(lines, m.spinner.View()+" "+dimStyle.Render("loading playlist..."))
+		lines = append(lines, dimStyle.Width(width).Render(padRight(m.spinner.View()+" loading playlist...", width)))
 	case m.searching:
-		lines = append(lines, m.spinner.View()+" "+dimStyle.Render("searching..."))
+		lines = append(lines, dimStyle.Width(width).Render(padRight(m.spinner.View()+" searching...", width)))
 	case m.playlistErr != nil:
-		lines = append(lines, errorStyle.Render(truncate("playlist error: "+m.playlistErr.Error(), width)))
+		lines = append(lines, errorStyle.Width(width).Render(padRight(truncate("playlist error: "+m.playlistErr.Error(), width), width)))
 	case m.searchErr != nil:
-		lines = append(lines, errorStyle.Render(truncate("search error: "+m.searchErr.Error(), width)))
+		lines = append(lines, errorStyle.Width(width).Render(padRight(truncate("search error: "+m.searchErr.Error(), width), width)))
 	case m.lastQuery != "" && len(m.results) == 0:
-		lines = append(lines, dimStyle.Render(truncate(fmt.Sprintf("no results for %q", m.lastQuery), width)))
+		lines = append(lines, dimStyle.Width(width).Render(padRight(truncate(fmt.Sprintf("no results for %q", m.lastQuery), width), width)))
 	case strings.HasPrefix(m.middleTitle, "Playlist:") && len(m.results) == 0:
-		lines = append(lines, dimStyle.Render(truncate("playlist is empty", width)))
+		lines = append(lines, dimStyle.Width(width).Render(padRight(truncate("playlist is empty", width), width)))
 	case len(m.results) > 0:
 		off := m.offset
 		if off < 0 {
@@ -769,13 +1585,17 @@ func (m Model) middlePane(height, width int) string {
 }
 
 func (m Model) rightPane(height, width int) string {
-	var lines []string
-	switch m.pane {
-	case paneLyrics:
-		lines = append(lines, accentStyle.Render(truncate("Lyrics", width)))
+	var headerText string
+	if m.pane == paneLyrics {
+		headerText = "Lyrics"
+	} else {
+		headerText = "Queue"
+	}
+	header := accentStyle.Width(width).Render(padRight(truncate(headerText, width), width))
+	lines := []string{header}
+	if m.pane == paneLyrics {
 		lines = append(lines, m.lyricsLines(height-1, width)...)
-	default:
-		lines = append(lines, accentStyle.Render(truncate("Queue", width)))
+	} else {
 		lines = append(lines, m.queueLines(height-1, width)...)
 	}
 	return renderPane(lines, height, width)
@@ -784,7 +1604,7 @@ func (m Model) rightPane(height, width int) string {
 func (m Model) queueRows(width int) []paneRow {
 	tracks := m.q.Tracks()
 	if len(tracks) == 0 {
-		return []paneRow{{text: dimStyle.Render(padRight(truncate("queue empty", width), width)), owner: -1}}
+		return []paneRow{{text: dimStyle.Width(width).Render(padRight(truncate("queue empty", width), width)), owner: -1}}
 	}
 	pos := m.q.Pos()
 	var rows []paneRow
@@ -804,11 +1624,21 @@ func (m Model) queueRows(width int) []paneRow {
 			if i == pos && j == 0 {
 				marker = "♪ "
 			}
-			rowText := padRight(truncate(marker+line, width), width)
+			rowPlain := padRight(truncate(marker+line, width), width)
 			if i == pos {
-				rowText = selectedStyle.Width(width).Render(rowText)
+				rows = append(rows, paneRow{text: selectedStyle.Width(width).Render(rowPlain), owner: i})
+			} else {
+				styled := baseLineStyle.Width(width).Render(rowPlain)
+				if idx := strings.Index(rowPlain, " — "); idx >= 0 {
+					titlePart := rowPlain[:idx]
+					rest := rowPlain[idx:]
+					styled = baseLineStyle.Render(titlePart) + secondaryStyle.Render(rest)
+					if gap := width - lipgloss.Width(rowPlain); gap > 0 {
+						styled += baseLineStyle.Render(strings.Repeat(" ", gap))
+					}
+				}
+				rows = append(rows, paneRow{text: styled, owner: i})
 			}
-			rows = append(rows, paneRow{text: rowText, owner: i})
 		}
 	}
 	return rows
@@ -839,13 +1669,13 @@ func (m Model) queueLines(maxH, width int) []string {
 
 func (m Model) lyricsRows(width int) []paneRow {
 	if m.lyricsLoading {
-		return []paneRow{{text: dimStyle.Render(padRight(truncate("loading lyrics...", width), width)), owner: -1}}
+		return []paneRow{{text: dimStyle.Width(width).Render(padRight(truncate("loading lyrics...", width), width)), owner: -1}}
 	}
 	if m.lyricsErr != nil {
-		return []paneRow{{text: errorStyle.Render(padRight(truncate("lyrics error: "+m.lyricsErr.Error(), width), width)), owner: -1}}
+		return []paneRow{{text: errorStyle.Width(width).Render(padRight(truncate("lyrics error: "+m.lyricsErr.Error(), width), width)), owner: -1}}
 	}
 	if m.lyrics == nil || (len(m.lyrics.Synced) == 0 && strings.TrimSpace(m.lyrics.Plain) == "") {
-		return []paneRow{{text: dimStyle.Render(padRight(truncate("no lyrics", width), width)), owner: -1}}
+		return []paneRow{{text: dimStyle.Width(width).Render(padRight(truncate("no lyrics", width), width)), owner: -1}}
 	}
 
 	var rows []paneRow
@@ -855,9 +1685,9 @@ func (m Model) lyricsRows(width int) []paneRow {
 			wrapped := wrapText(l.Text, width)
 			for _, line := range wrapped {
 				padded := padRight(line, width)
-				styled := lyricsStyle.Render(padded)
+				styled := lyricsStyle.Width(width).Render(padded)
 				if i == active {
-					styled = lyricsActiveStyle.Render(padded)
+					styled = lyricsActiveStyle.Width(width).Render(padded)
 				}
 				rows = append(rows, paneRow{text: styled, owner: i})
 			}
@@ -870,7 +1700,7 @@ func (m Model) lyricsRows(width int) []paneRow {
 		wrapped := wrapText(pl, width)
 		for _, line := range wrapped {
 			rows = append(rows, paneRow{
-				text:  lyricsStyle.Render(padRight(line, width)),
+				text:  lyricsStyle.Width(width).Render(padRight(line, width)),
 				owner: -1,
 			})
 		}
@@ -902,9 +1732,11 @@ func (m Model) lyricsLines(maxH, width int) []string {
 }
 
 func (m Model) renderRow(t ytmusic.Track, selected, playing bool, width int, focused bool) string {
-	marker := "  "
+	markerPlain := "  "
+	markerStyle := baseLineStyle
 	if playing {
-		marker = "♪ "
+		markerPlain = "♪ "
+		markerStyle = greenStyle.Bold(true)
 	}
 
 	const durW = 6
@@ -914,15 +1746,16 @@ func (m Model) renderRow(t ytmusic.Track, selected, playing bool, width int, foc
 	if dur == "" {
 		dur = "-"
 	}
-	dur = padLeft(truncate(dur, durW), durW)
+	durPlain := padLeft(truncate(dur, durW), durW)
 
-	markerW := lipgloss.Width(marker)
+	markerW := lipgloss.Width(markerPlain)
 	avail := width - markerW - durW - gap
 	if avail < 1 {
 		avail = 1
 	}
 
-	var main string
+	var mainPlain string
+	var titlePlain, artistPlain string
 	if avail >= 18 {
 		cols := avail - 1
 		if cols < 2 {
@@ -940,21 +1773,48 @@ func (m Model) renderRow(t ytmusic.Track, selected, playing bool, width int, foc
 				titleW = 1
 			}
 		}
-		main = padRight(truncate(t.Title, titleW), titleW) +
-			" " +
-			padRight(truncate(t.Artist, artistW), artistW)
+		titlePlain = padRight(truncate(t.Title, titleW), titleW)
+		artistPlain = padRight(truncate(t.Artist, artistW), artistW)
+		mainPlain = titlePlain + " " + artistPlain
 	} else {
-		main = padRight(truncate(t.Title+" — "+t.Artist, avail), avail)
+		mainPlain = padRight(truncate(t.Title+" — "+t.Artist, avail), avail)
+		titlePlain = mainPlain
 	}
 
-	row := marker + main + strings.Repeat(" ", gap) + dur
-	row = padRight(truncate(row, width), width)
+	fullPlain := markerPlain + mainPlain + strings.Repeat(" ", gap) + durPlain
+	fullPlain = padRight(truncate(fullPlain, width), width)
 
 	if selected {
 		if focused {
-			return selectedStyle.Width(width).Render(row)
+			return selectedStyle.Width(width).Render(fullPlain)
 		}
-		return unfocusedSelectedStyle.Render(row)
+		return unfocusedSelectedStyle.Width(width).Render(fullPlain)
+	}
+
+	titleStyleRow := baseLineStyle
+	if playing {
+		titleStyleRow = blueStyle.Bold(true)
+	}
+
+	if avail >= 18 {
+		row := markerStyle.Render(markerPlain) +
+			titleStyleRow.Render(titlePlain) +
+			baseLineStyle.Render(" ") +
+			secondaryStyle.Render(artistPlain) +
+			baseLineStyle.Render(strings.Repeat(" ", gap)) +
+			yellowStyle.Render(durPlain)
+		if gap := width - lipgloss.Width(row); gap > 0 {
+			row += baseLineStyle.Render(strings.Repeat(" ", gap))
+		}
+		return row
+	}
+
+	row := markerStyle.Render(markerPlain) +
+		titleStyleRow.Render(mainPlain) +
+		baseLineStyle.Render(strings.Repeat(" ", gap)) +
+		yellowStyle.Render(durPlain)
+	if gap := width - lipgloss.Width(row); gap > 0 {
+		row += baseLineStyle.Render(strings.Repeat(" ", gap))
 	}
 	return row
 }
@@ -1107,7 +1967,14 @@ func (m *Model) syncLyricsOffset() {
 }
 
 func (m Model) bodyHeight() int {
-	h := m.screenHeight() - lipgloss.Height(m.headerView()) - lipgloss.Height(m.progressView()) - lipgloss.Height(m.footerView())
+	used := lipgloss.Height(m.headerView()) + lipgloss.Height(m.progressView()) + lipgloss.Height(m.footerView())
+	if m.input.Focused() {
+		used++
+	}
+	if m.popup != popupNone {
+		used += lipgloss.Height(m.popupView())
+	}
+	h := m.screenHeight() - used
 	if h < 1 {
 		h = 1
 	}
@@ -1115,10 +1982,7 @@ func (m Model) bodyHeight() int {
 }
 
 func (m Model) middleVisibleRows() int {
-	h := m.bodyHeight() - 1 // pane header
-	if m.input.Focused() {
-		h -= lipgloss.Height(inputBorderStyle.Render(m.input.View()))
-	}
+	h := m.bodyHeight() - 1
 	if m.searching || m.playlistLoading || m.searchErr != nil || m.playlistErr != nil || (m.lastQuery != "" && len(m.results) == 0) {
 		h--
 	}
@@ -1158,9 +2022,23 @@ func renderPane(lines []string, height, width int) string {
 		lines = append(lines, "")
 	}
 	for i, l := range lines {
-		lines[i] = padRight(l, width)
+		w := lipgloss.Width(l)
+		if w < width {
+			l += baseLineStyle.Render(strings.Repeat(" ", width-w))
+		}
+		if !strings.Contains(l, "\x1b[") {
+			l = baseLineStyle.Width(width).Render(l)
+		}
+		lines[i] = l
 	}
 	return strings.Join(lines, "\n")
+}
+
+func padRightStyled(s string, width int) string {
+	if gap := width - lipgloss.Width(s); gap > 0 {
+		return s + baseLineStyle.Render(strings.Repeat(" ", gap))
+	}
+	return s
 }
 
 func wrapText(s string, width int) []string {
@@ -1265,18 +2143,4 @@ func padLeft(s string, width int) string {
 		return strings.Repeat(" ", gap) + s
 	}
 	return s
-}
-
-func (m Model) nextTrackOnEnd() (ytmusic.Track, bool) {
-	switch m.repeat {
-	case repeatOne:
-		return m.q.Current()
-	case repeatAll:
-		if t, ok := m.q.Next(); ok {
-			return t, true
-		}
-		return m.q.JumpTo(0)
-	default:
-		return m.q.Next()
-	}
 }

@@ -12,6 +12,7 @@ import (
 type fakePlayer struct {
 	loaded []string
 	pauses int
+	seeks  []float64
 	events chan player.Event
 }
 
@@ -26,6 +27,11 @@ func (f *fakePlayer) Load(url string) error {
 
 func (f *fakePlayer) TogglePause() error {
 	f.pauses++
+	return nil
+}
+
+func (f *fakePlayer) Seek(seconds float64) error {
+	f.seeks = append(f.seeks, seconds)
 	return nil
 }
 
