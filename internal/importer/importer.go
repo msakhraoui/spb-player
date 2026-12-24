@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +13,10 @@ import (
 	"github.com/msakhraoui/spb-player/internal/ytmusic"
 )
 
-const maxDurationDiff = 15 * time.Second
+const (
+	maxDurationDiff = 15 * time.Second
+	importPace      = 350 * time.Millisecond
+)
 
 type Match struct {
 	Spotify spotify.Track
@@ -33,22 +37,93 @@ type Result struct {
 	Misses      []Miss
 }
 
-// Import reads a Spotify playlist, matches tracks by closest duration,
-// creates a private YouTube Music playlist, and adds matches in order.
-func Import(ctx context.Context, link string, progress func(done, total int)) (*Result, error) {
-	playlistID, err := spotify.ParsePlaylistID(link)
+var (
+	parenRe    = regexp.MustCompile(`\([^)]*\)|\[[^\]]*\]`)
+	featRe     = regexp.MustCompile(`(?i)\b(feat\.?|ft\.?|featuring|with)\b.*$`)
+	nonAlnumRe = regexp.MustCompile(`[^a-z0-9]+`)
+)
+
+func normalizeTitle(s string) string {
+	s = strings.ToLower(s)
+	s = featRe.ReplaceAllString(s, "")
+	s = parenRe.ReplaceAllString(s, "")
+	s = nonAlnumRe.ReplaceAllString(s, " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func tokens(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.Fields(s) {
+		if w != "" {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+func tokenOverlap(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range a {
+		if b[k] {
+			inter++
+		}
+	}
+	minLen := len(a)
+	if len(b) < minLen {
+		minLen = len(b)
+	}
+	return float64(inter) / float64(minLen)
+}
+
+func titleMatches(spotifyTitle, ytTitle string) bool {
+	a := normalizeTitle(spotifyTitle)
+	b := normalizeTitle(ytTitle)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b || strings.Contains(a, b) || strings.Contains(b, a) {
+		return true
+	}
+	return tokenOverlap(tokens(a), tokens(b)) >= 0.6
+}
+
+func normalizeArtist(s string) string {
+	s = strings.ToLower(s)
+	s = parenRe.ReplaceAllString(s, "")
+	s = nonAlnumRe.ReplaceAllString(s, " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func artistMatches(spotifyArtists []string, ytArtist string) bool {
+	yt := normalizeArtist(ytArtist)
+	if yt == "" || len(spotifyArtists) == 0 {
+		return false
+	}
+	ytTokens := tokens(yt)
+	for _, a := range spotifyArtists {
+		na := normalizeArtist(a)
+		if na == "" {
+			continue
+		}
+		if strings.Contains(yt, na) || strings.Contains(na, yt) {
+			return true
+		}
+		if tokenOverlap(tokens(na), ytTokens) >= 0.5 {
+			return true
+		}
+	}
+	return false
+}
+
+// Import reads a public Spotify playlist, matches tracks by title, artist and
+// closest duration, creates a private YouTube Music playlist, and adds matches in order.
+func Import(ctx context.Context, link string, progress func(matched, total int)) (*Result, error) {
+	title, tracks, err := spotify.FetchPlaylist(ctx, link)
 	if err != nil {
 		return nil, err
-	}
-
-	client := spotify.NewClient()
-	title, err := client.Title(ctx, playlistID)
-	if err != nil {
-		return nil, fmt.Errorf("get spotify playlist title: %w", err)
-	}
-	tracks, err := client.Tracks(ctx, playlistID)
-	if err != nil {
-		return nil, fmt.Errorf("get spotify playlist tracks: %w", err)
 	}
 	if strings.TrimSpace(title) == "" {
 		title = "Imported Playlist"
@@ -63,6 +138,13 @@ func Import(ctx context.Context, link string, progress func(done, total int)) (*
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return res, ctx.Err()
+			case <-time.After(importPace):
+			}
+		}
 
 		yt, diff, err := findMatch(ctx, st)
 		switch {
@@ -72,7 +154,7 @@ func Import(ctx context.Context, link string, progress func(done, total int)) (*
 			}
 			res.Misses = append(res.Misses, Miss{Spotify: st, Reason: err.Error()})
 		case yt == nil:
-			reason := "no close duration match"
+			reason := "no close title/artist/duration match"
 			if diff > 0 {
 				reason = fmt.Sprintf("no match within %s (closest %s)", maxDurationDiff, diff.Round(time.Second))
 			}
@@ -82,7 +164,7 @@ func Import(ctx context.Context, link string, progress func(done, total int)) (*
 		}
 
 		if progress != nil {
-			progress(i+1, len(tracks))
+			progress(len(res.Matched), len(tracks))
 		}
 	}
 
@@ -122,6 +204,8 @@ func findMatch(ctx context.Context, st spotify.Track) (*ytmusic.Track, time.Dura
 
 	var best *ytmusic.Track
 	var bestDiff time.Duration
+	var closestDiff time.Duration
+	hasClosest := false
 
 	for i := range results {
 		r := &results[i]
@@ -136,6 +220,19 @@ func findMatch(ctx context.Context, st spotify.Track) (*ytmusic.Track, time.Dura
 		if diff < 0 {
 			diff = -diff
 		}
+		if !hasClosest || diff < closestDiff {
+			closestDiff = diff
+			hasClosest = true
+		}
+		if diff > maxDurationDiff {
+			continue
+		}
+		if !titleMatches(st.Title, r.Title) {
+			continue
+		}
+		if !artistMatches(st.Artists, r.Artist) {
+			continue
+		}
 		if best == nil || diff < bestDiff {
 			best = r
 			bestDiff = diff
@@ -143,10 +240,10 @@ func findMatch(ctx context.Context, st spotify.Track) (*ytmusic.Track, time.Dura
 	}
 
 	if best == nil {
+		if hasClosest {
+			return nil, closestDiff, nil
+		}
 		return nil, 0, nil
-	}
-	if bestDiff > maxDurationDiff {
-		return nil, bestDiff, nil
 	}
 	return best, bestDiff, nil
 }
