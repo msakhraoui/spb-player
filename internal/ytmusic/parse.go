@@ -2,6 +2,7 @@ package ytmusic
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
 
@@ -12,7 +13,16 @@ type Track struct {
 	Duration string
 }
 
-// walk collects every musicResponsiveListItemRenderer map in the tree.
+func (t Track) URL() string {
+	return "https://www.youtube.com/watch?v=" + t.VideoID
+}
+
+var durationRe = regexp.MustCompile(`^\d{1,2}:\d{2}(?::\d{2})?$`)
+
+func isDurationText(s string) bool {
+	return durationRe.MatchString(strings.TrimSpace(s))
+}
+
 func walk(node any, out *[]map[string]any) {
 	switch v := node.(type) {
 	case map[string]any:
@@ -29,7 +39,6 @@ func walk(node any, out *[]map[string]any) {
 	}
 }
 
-// columnRuns returns text.runs from a flexColumn entry.
 func columnRuns(col map[string]any) []any {
 	rc, ok := col["musicResponsiveListItemFlexColumnRenderer"].(map[string]any)
 	if !ok {
@@ -43,26 +52,57 @@ func columnRuns(col map[string]any) []any {
 	return runs
 }
 
-// artistAndDuration joins runs until the first " • " and takes the last run as duration.
+func fixedColumnText(col map[string]any) string {
+	rc, ok := col["musicResponsiveListItemFixedColumnRenderer"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	text, ok := rc["text"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	if s, ok := text["simpleText"].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	runs, _ := text["runs"].([]any)
+	var b strings.Builder
+	for _, raw := range runs {
+		if rm, ok := raw.(map[string]any); ok {
+			if s, ok := rm["text"].(string); ok {
+				b.WriteString(s)
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func artistAndDuration(runs []any) (artist, duration string) {
 	var b strings.Builder
+	seenBullet := false
 	for _, raw := range runs {
 		rm, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
 		s, _ := rm["text"].(string)
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if isDurationText(trimmed) {
+			duration = trimmed
+			continue
+		}
 		if strings.Contains(s, "•") {
-			break
+			seenBullet = true
+			continue
 		}
-		b.WriteString(s)
-	}
-	if n := len(runs); n > 0 {
-		if last, ok := runs[n-1].(map[string]any); ok {
-			duration, _ = last["text"].(string)
+		if !seenBullet {
+			b.WriteString(s)
 		}
 	}
-	return strings.TrimSpace(b.String()), duration
+	artist = strings.TrimSpace(b.String())
+	return artist, duration
 }
 
 func parseRenderer(r map[string]any) (Track, bool) {
@@ -70,6 +110,13 @@ func parseRenderer(r map[string]any) (Track, bool) {
 
 	if pid, ok := r["playlistItemData"].(map[string]any); ok {
 		t.VideoID, _ = pid["videoId"].(string)
+	}
+	if t.VideoID == "" {
+		if ne, ok := r["navigationEndpoint"].(map[string]any); ok {
+			if we, ok := ne["watchEndpoint"].(map[string]any); ok {
+				t.VideoID, _ = we["videoId"].(string)
+			}
+		}
 	}
 	if t.VideoID == "" {
 		return t, false
@@ -91,6 +138,20 @@ func parseRenderer(r map[string]any) (Track, bool) {
 			t.Artist, t.Duration = artistAndDuration(columnRuns(c1))
 		}
 	}
+
+	if fixed, ok := r["fixedColumns"].([]any); ok {
+		for _, fc := range fixed {
+			fcm, ok := fc.(map[string]any)
+			if !ok {
+				continue
+			}
+			if s := fixedColumnText(fcm); isDurationText(s) {
+				t.Duration = s
+				break
+			}
+		}
+	}
+
 	return t, true
 }
 
@@ -111,8 +172,4 @@ func parseSearch(data []byte) ([]Track, error) {
 		tracks = append(tracks, t)
 	}
 	return tracks, nil
-}
-
-func (t Track) URL() string {
-	return "https://www.youtube.com/watch?v=" + t.VideoID
 }

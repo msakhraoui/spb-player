@@ -25,3 +25,26 @@ func TestParseSearchFirstTrack(t *testing.T) {
 		t.Errorf("Artist = %q, want %q", first.Artist, "Daft Punk & Julian Casablancas")
 	}
 }
+
+func TestParseRendererPlaylistFixedColumnsDuration(t *testing.T) {
+	raw := map[string]any{
+		"playlistItemData": map[string]any{"videoId": "vid9"},
+		"flexColumns": []any{
+			map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Some Song"}}}}},
+			map[string]any{"musicResponsiveListItemFlexColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "Some Artist"}, map[string]any{"text": " • "}, map[string]any{"text": "Some Album"}}}}},
+		},
+		"fixedColumns": []any{
+			map[string]any{"musicResponsiveListItemFixedColumnRenderer": map[string]any{"text": map[string]any{"runs": []any{map[string]any{"text": "4:05"}}}}},
+		},
+	}
+	tr, ok := parseRenderer(raw)
+	if !ok {
+		t.Fatal("parseRenderer returned false")
+	}
+	if tr.Duration != "4:05" {
+		t.Fatalf("Duration = %q, want 4:05", tr.Duration)
+	}
+	if tr.Artist != "Some Artist" {
+		t.Fatalf("Artist = %q, want Some Artist", tr.Artist)
+	}
+}

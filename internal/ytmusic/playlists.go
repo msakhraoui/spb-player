@@ -407,3 +407,16 @@ func PlaylistTracks(ctx context.Context, browseID string) ([]Track, error) {
 	}
 	return all, nil
 }
+
+// DeletePlaylist deletes a YouTube Music playlist owned by the current user.
+func DeletePlaylist(ctx context.Context, browseID string) error {
+	id := strings.TrimPrefix(strings.TrimSpace(browseID), "VL")
+	if id == "" {
+		return fmt.Errorf("empty playlist id")
+	}
+	body := baseBody(map[string]any{
+		"playlistId": id,
+	})
+	_, _, err := postAuthed(ctx, "playlist/delete", body)
+	return err
+}
