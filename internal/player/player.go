@@ -15,7 +15,6 @@ type Player struct {
 	socketPath string
 }
 
-// New spawns mpv, connects to its IPC socket, and returns a Player.
 func New(socketPath string) (*Player, error) {
 	cmd, conn, err := Start(socketPath)
 	if err != nil {
@@ -32,12 +31,86 @@ func (p *Player) Load(url string) error {
 	return Send(p.conn, "loadfile", url)
 }
 
+// LoadPlaylist replaces mpv's internal playlist with urls and plays startIdx.
+// Having the full queue inside mpv's playlist enables mpv-mpris Next/Prev/Seek.
+func (p *Player) LoadPlaylist(urls []string, startIdx int) error {
+	clean := make([]string, 0, len(urls))
+	for _, u := range urls {
+		if u != "" {
+			clean = append(clean, u)
+		}
+	}
+	if len(clean) == 0 {
+		return Send(p.conn, "playlist-clear")
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if startIdx >= len(clean) {
+		startIdx = len(clean) - 1
+	}
+
+	if err := Send(p.conn, "playlist-clear"); err != nil {
+		return err
+	}
+
+	// 1. Load the start track directly — this starts playback immediately.
+	if err := Send(p.conn, "loadfile", clean[startIdx]); err != nil {
+		return err
+	}
+
+	for i := 0; i < startIdx; i++ {
+		if err := Send(p.conn, "loadfile", clean[i], "insert-at", i); err != nil {
+			return err
+		}
+	}
+
+	for i := startIdx + 1; i < len(clean); i++ {
+		if err := Send(p.conn, "loadfile", clean[i], "append"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *Player) TogglePause() error {
 	return Send(p.conn, "cycle", "pause")
 }
 
 func (p *Player) Seek(seconds float64) error {
 	return Send(p.conn, "seek", seconds, "absolute")
+}
+
+func (p *Player) Next() error {
+	return Send(p.conn, "playlist-next")
+}
+
+func (p *Player) Prev() error {
+	return Send(p.conn, "playlist-prev")
+}
+
+func (p *Player) SetShuffle(on bool) error {
+	return Send(p.conn, "set", "shuffle", on)
+}
+
+func (p *Player) SetRepeat(mode string) error {
+	switch mode {
+	case "one":
+		if err := Send(p.conn, "set", "loop-playlist", "no"); err != nil {
+			return err
+		}
+		return Send(p.conn, "set", "loop-file", "inf")
+	case "all":
+		if err := Send(p.conn, "set", "loop-file", "no"); err != nil {
+			return err
+		}
+		return Send(p.conn, "set", "loop-playlist", "inf")
+	default:
+		if err := Send(p.conn, "set", "loop-file", "no"); err != nil {
+			return err
+		}
+		return Send(p.conn, "set", "loop-playlist", "no")
+	}
 }
 
 func (p *Player) AddVolume(delta float64) error {
@@ -52,7 +125,6 @@ func (p *Player) Events() <-chan Event {
 	return Events(p.conn)
 }
 
-// Close closes the IPC connection, kills and reaps mpv, and removes the socket file.
 func (p *Player) Close() error {
 	var err error
 	if p.conn != nil {
@@ -68,8 +140,6 @@ func (p *Player) Close() error {
 	return err
 }
 
-// Start launches mpv with an idle IPC socket and returns the running
-// command plus a connection to the socket once it accepts dials.
 func Start(socketPath string) (*exec.Cmd, net.Conn, error) {
 	cmd := exec.Command("mpv",
 		"--idle",
@@ -104,7 +174,6 @@ func Start(socketPath string) (*exec.Cmd, net.Conn, error) {
 	return cmd, conn, nil
 }
 
-// Send writes one mpv IPC command as a JSON line to conn.
 func Send(conn net.Conn, args ...any) error {
 	payload := struct {
 		Command []any `json:"command"`
@@ -118,7 +187,6 @@ func Send(conn net.Conn, args ...any) error {
 	return err
 }
 
-// Observe asks mpv to emit property-change events for the given properties.
 func Observe(conn net.Conn, props ...string) error {
 	for i, p := range props {
 		if err := Send(conn, "observe_property", i+1, p); err != nil {
