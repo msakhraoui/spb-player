@@ -32,7 +32,7 @@ main view:
 </p>
 queue:
 <p align="center">
-  <img src="pictures/queue.png" width="800" />
+  <img src="pictures/queue.png" />
 </p>
 searchbar:
 <p align="center">
