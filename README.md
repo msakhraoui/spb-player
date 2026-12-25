@@ -20,13 +20,30 @@ Built with [Bubble Tea v2](https://github.com/charmbracelet/bubbletea) and [Lip 
 - **Browser cookie auth** — reads YouTube cookies automatically from Firefox / LibreWolf (`cookies.sqlite` via pure-Go `modernc.org/sqlite`), with manual paste fallback
 - **Session restore** — remembers the last opened playlist and selected track in `state.json` without auto-playing on launch
 - **Neovim-inspired dark theme** — charcoal background with coral-red accents, soft text hierarchy, and aligned columns
+- **song radio** — play suggested songs outside of playlists
 
 ---
+
+## Showcase
+
+main view:
+<p align="center">
+  <img src="pictures/mainview.png" width="800" />
+</p>
+queue:
+<p align="center">
+  <img src="pictures/queue.png" width="800" />
+</p>
+searchbar:
+<p align="center">
+  <img src="pictures/searchbar.png" width="800" />
+</p>
 
 ## Requirements
 
 - **Go 1.21+** (when building from source)
 - **[mpv](https://mpv.io/)** — audio playback backend
+- **[mpv-mpris](https://mpv.io/)** — just for the widget integration and control from it
 - **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — required by `mpv` to resolve YouTube streams
 - A logged-in **YouTube Music** session in Firefox or LibreWolf (or a saved cookie file)
 
@@ -34,19 +51,19 @@ Install dependencies:
 
 ```bash
 # Debian / Ubuntu
-sudo apt install mpv yt-dlp
+sudo apt install mpv mpv-mpris yt-dlp
 
 # Arch
-sudo pacman -S mpv yt-dlp
+sudo pacman -S mpv mpv-mpris yt-dlp
 
 # Fedora
-sudo dnf install mpv yt-dlp
+sudo dnf install mpv mpv-mpris yt-dlp
 
 # macOS
-brew install mpv yt-dlp
+brew install mpv mpv-mpris yt-dlp
 
 # Windows (PowerShell)
-winget install mpv
+winget install mpv mpv
 winget install yt-dlp
 ```
 
@@ -98,7 +115,7 @@ Installs to `~/.local/bin/spb` on Unix and `%LOCALAPPDATA%\Programs\spb\spb.exe`
 
 ### 1. Authenticate (one time)
 
-Make sure you are logged into [music.youtube.com](https://music.youtube.com) in Firefox or LibreWolf, then:
+Make sure you are logged into [music.youtube.com](https://music.youtube.com) in any browser you'r using, then:
 
 ```bash
 spb auth
