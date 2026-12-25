@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
+	"net/url"
 	"strings"
 	"time"
 
@@ -19,17 +19,23 @@ import (
 	"github.com/msakhraoui/spb-player/internal/ytmusic"
 )
 
-// Player is the subset of internal/player the TUI depends on.
 type Player interface {
 	Load(url string) error
+	LoadPlaylist(urls []string, startIdx int) error
 	TogglePause() error
 	Seek(seconds float64) error
+	Next() error
+	Prev() error
+	SetShuffle(on bool) error
+	SetRepeat(mode string) error
 	Events() <-chan player.Event
 }
 
 type mpvEventMsg player.Event
 
-type retryMsg struct{}
+type retryMsg struct {
+	idx int
+}
 
 type searchMsg struct {
 	query  string
@@ -74,6 +80,19 @@ type trackAddedMsg struct {
 	err           error
 }
 
+type playlistSyncedMsg struct {
+	idx   int
+	track ytmusic.Track
+	err   error
+}
+
+type radioMsg struct {
+	seedID    string
+	seedTitle string
+	tracks    []ytmusic.Track
+	err       error
+}
+
 type paneMode int
 
 const (
@@ -95,6 +114,17 @@ const (
 	repeatAll
 	repeatOne
 )
+
+func (r repeatMode) String() string {
+	switch r {
+	case repeatAll:
+		return "all"
+	case repeatOne:
+		return "one"
+	default:
+		return "off"
+	}
+}
 
 type popupMode int
 
@@ -166,11 +196,15 @@ type Model struct {
 	duration      float64
 	repeat        repeatMode
 	shuffle       bool
+	loopFile      bool
+	loopPlaylist  bool
 
-	currentEntryID int
+	currentVideoID string
 	switching      bool
 	retryCount     int
 	loadErr        string
+
+	radioLoading bool
 
 	popup         popupMode
 	popupSelected int
@@ -204,9 +238,10 @@ func New(p Player, q *queue.Queue) Model {
 		focus:            focusTracks,
 		playlistsLoading: true,
 	}
-	if _, ok := q.Current(); ok {
+	if t, ok := q.Current(); ok {
 		m.lyricsLoading = true
 		m.switching = true
+		m.currentVideoID = t.VideoID
 		m.results = q.Tracks()
 		m.middleTitle = "Tracks"
 	} else {
@@ -298,23 +333,53 @@ func addToPlaylistCmd(playlistID, playlistTitle, videoID string) tea.Cmd {
 	}
 }
 
+func playlistURLs(tracks []ytmusic.Track) []string {
+	urls := make([]string, 0, len(tracks))
+	for _, t := range tracks {
+		if t.VideoID != "" {
+			urls = append(urls, t.URL())
+		}
+	}
+	return urls
+}
+
+func loadPlaylistCmd(p Player, tracks []ytmusic.Track, start int) tea.Cmd {
+	return func() tea.Msg {
+		urls := playlistURLs(tracks)
+		if len(urls) == 0 {
+			return playlistSyncedMsg{idx: start}
+		}
+		if err := p.LoadPlaylist(urls, start); err != nil {
+			return playlistSyncedMsg{idx: start, err: err}
+		}
+		var tr ytmusic.Track
+		if start >= 0 && start < len(tracks) {
+			tr = tracks[start]
+		}
+		return playlistSyncedMsg{idx: start, track: tr}
+	}
+}
+
+func songRadioCmd(seed ytmusic.Track, seedTitle string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		tracks, err := ytmusic.SongRadio(ctx, seed.VideoID)
+		return radioMsg{seedID: seed.VideoID, seedTitle: seedTitle, tracks: tracks, err: err}
+	}
+}
+
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{waitForEvent(m.events), playlistsCmd()}
 	if t, ok := m.q.Current(); ok {
-		_ = m.p.Load(t.URL())
-		cmds = append(cmds, lyricsCmd(t))
+		cmds = append(cmds, loadPlaylistCmd(m.p, m.q.Tracks(), m.q.Pos()), lyricsCmd(t))
 	} else if m.activePlaylist != "" {
 		cmds = append(cmds, playlistTracksCmd(m.activePlaylist, m.activePlaylistTitle), m.spinner.Tick)
 	}
 	return tea.Batch(cmds...)
 }
 
-func (m Model) beginTrack(t ytmusic.Track) (Model, tea.Cmd) {
-	return m.beginTrackEx(t, false)
-}
-
-func (m Model) beginTrackEx(t ytmusic.Track, keepRetry bool) (Model, tea.Cmd) {
-	_ = m.p.Load(t.URL())
+func (m Model) startQueueAndPlay(t ytmusic.Track, lyrics bool) (Model, tea.Cmd) {
 	m.timePos = 0
 	m.duration = 0
 	m.lyrics = nil
@@ -323,9 +388,9 @@ func (m Model) beginTrackEx(t ytmusic.Track, keepRetry bool) (Model, tea.Cmd) {
 	m.lyricsOffset = 0
 	m.switching = true
 	m.loadErr = ""
-	if !keepRetry {
-		m.retryCount = 0
-	}
+	m.currentVideoID = t.VideoID
+	m.retryCount = 0
+
 	if m.activePlaylist != "" {
 		_ = state.Save(state.State{
 			PlaylistID:    m.activePlaylist,
@@ -334,7 +399,12 @@ func (m Model) beginTrackEx(t ytmusic.Track, keepRetry bool) (Model, tea.Cmd) {
 		})
 	}
 	m.syncQueueOffset()
-	return m, lyricsCmd(t)
+
+	cmds := []tea.Cmd{loadPlaylistCmd(m.p, m.q.Tracks(), m.q.Pos())}
+	if lyrics {
+		cmds = append(cmds, lyricsCmd(t))
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m Model) openPlaylist(idx int) (Model, tea.Cmd) {
@@ -360,6 +430,35 @@ func (m Model) pointedTrack() (ytmusic.Track, bool) {
 		return m.results[m.selected], true
 	}
 	return m.q.Current()
+}
+
+func (m Model) goToSongRadio() (Model, tea.Cmd) {
+	if m.radioLoading {
+		return m, nil
+	}
+	var seed ytmusic.Track
+	var ok bool
+
+	if cur, cok := m.q.Current(); cok && cur.VideoID != "" && m.duration > 0 {
+		seed, ok = cur, true
+	}
+	if !ok {
+		if pt, pok := m.pointedTrack(); pok && pt.VideoID != "" {
+			seed, ok = pt, true
+		}
+	}
+	if !ok {
+		m.status = "no track selected for song radio"
+		return m, nil
+	}
+
+	m.radioLoading = true
+	m.status = "Loading song radio..."
+	title := strings.TrimSpace(seed.Artist + " — " + seed.Title)
+	if title == "—" || title == "" {
+		title = seed.Title
+	}
+	return m, songRadioCmd(seed, title)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -408,29 +507,49 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
-		if m.searching || m.playlistLoading || m.popupLoading {
+		if m.searching || m.playlistLoading || m.popupLoading || m.radioLoading {
 			return m, cmd
 		}
 		return m, nil
 
-	case retryMsg:
-		if t, ok := m.q.Current(); ok {
-			return m.beginTrackEx(t, true)
+	case playlistSyncedMsg:
+		if msg.err != nil {
+			m.loadErr = "playlist sync error: " + msg.err.Error()
 		}
 		return m, nil
+
+	case radioMsg:
+		m.radioLoading = false
+		if msg.err != nil {
+			m.status = "radio error: " + msg.err.Error()
+			return m, nil
+		}
+		if len(msg.tracks) == 0 {
+			m.status = "no radio tracks found"
+			return m, nil
+		}
+		startIdx := 0
+		if len(msg.tracks) > 1 && msg.tracks[0].VideoID == msg.seedID {
+			startIdx = 1
+		}
+		m.q.Replace(msg.tracks...)
+		m.q.JumpTo(startIdx)
+		m.results = msg.tracks
+		m.selected = startIdx
+		m.offset = 0
+		m.middleTitle = "Radio: " + msg.seedTitle
+		m.activePlaylist = ""
+		m.activePlaylistTitle = "Radio: " + msg.seedTitle
+		m.ensureVisible(m.middleVisibleRows())
+		m.status = "Loaded song radio"
+		tr := msg.tracks[startIdx]
+		return m.startQueueAndPlay(tr, true)
 
 	case mpvEventMsg:
 		ev := player.Event(msg)
 		if ev.Event == "property-change" {
-			m.handleProperty(ev)
-			return m, waitForEvent(m.events)
-		}
-		if ev.Event == "start-file" {
-			if ev.PlaylistEntryID != 0 {
-				m.currentEntryID = ev.PlaylistEntryID
-			}
-			m.switching = false
-			return m, waitForEvent(m.events)
+			lyrCmd := m.handleProperty(ev)
+			return m, tea.Batch(waitForEvent(m.events), lyrCmd)
 		}
 		if ev.Event == "file-loaded" {
 			m.retryCount = 0
@@ -438,46 +557,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, waitForEvent(m.events)
 		}
 		if ev.Event == "end-file" {
-			if ev.PlaylistEntryID != 0 && m.currentEntryID != 0 {
-				if m.switching && ev.PlaylistEntryID == m.currentEntryID {
-					return m, waitForEvent(m.events)
-				}
-				if !m.switching && ev.PlaylistEntryID != m.currentEntryID {
-					return m, waitForEvent(m.events)
-				}
-				if m.switching && ev.PlaylistEntryID != m.currentEntryID {
-					m.currentEntryID = ev.PlaylistEntryID
-					m.switching = false
-				}
-			} else if ev.PlaylistEntryID != 0 && m.switching {
-				m.currentEntryID = ev.PlaylistEntryID
-				m.switching = false
-			}
-
 			switch ev.Reason {
 			case "eof":
-				if t, ok := m.nextTrackOnEnd(); ok {
-					next, lcmd := m.beginTrack(t)
-					return next, tea.Batch(waitForEvent(m.events), lcmd)
-				}
-				m.timePos = 0
-				m.duration = 0
-				m.lyricsLoading = false
 				return m, waitForEvent(m.events)
 			case "error":
-				if m.retryCount < 2 {
+				if m.retryCount < 1 && m.q.Pos() >= 0 {
 					m.retryCount++
+					idx := m.q.Pos()
 					return m, tea.Batch(waitForEvent(m.events), tea.Tick(600*time.Millisecond, func(time.Time) tea.Msg {
-						return retryMsg{}
+						return retryMsg{idx: idx}
 					}))
 				}
-				m.loadErr = "failed to play track — press enter to retry"
+				m.loadErr = "failed to play track"
 				return m, waitForEvent(m.events)
 			default:
 				return m, waitForEvent(m.events)
 			}
 		}
 		return m, waitForEvent(m.events)
+
+	case retryMsg:
+		if msg.idx >= 0 && msg.idx < len(m.q.Tracks()) {
+			_ = m.p.LoadPlaylist(playlistURLs(m.q.Tracks()), msg.idx)
+		}
+		return m, nil
 
 	case searchMsg:
 		if msg.query != m.lastQuery {
@@ -667,6 +770,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "s":
 			m.shuffle = !m.shuffle
+			_ = m.p.SetShuffle(m.shuffle)
 			return m, nil
 
 		case "r":
@@ -678,7 +782,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			default:
 				m.repeat = repeatOff
 			}
+			_ = m.p.SetRepeat(m.repeat.String())
 			return m, nil
+
+		case "R":
+			return m.goToSongRadio()
 
 		case "a":
 			if tr, ok := m.pointedTrack(); ok {
@@ -703,24 +811,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "n":
-			var t ytmusic.Track
-			var ok bool
-			if m.shuffle {
-				t, ok = m.randomTrack()
-			} else {
-				t, ok = m.q.Next()
-			}
-			if ok {
-				next, cmd := m.beginTrack(t)
-				return next, cmd
-			}
+			_ = m.p.Next()
 			return m, nil
 
 		case "b":
-			if t, ok := m.q.Prev(); ok {
-				next, cmd := m.beginTrack(t)
-				return next, cmd
-			}
+			_ = m.p.Prev()
 			return m, nil
 
 		case "j", "down":
@@ -754,8 +849,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(m.results) > 0 {
 				m.q.Replace(m.results...)
 				if t, ok := m.q.JumpTo(m.selected); ok {
-					next, cmd := m.beginTrack(t)
-					return next, cmd
+					return m.startQueueAndPlay(t, true)
 				}
 			}
 			return m, nil
@@ -777,6 +871,128 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func loopActive(data json.RawMessage) bool {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" || s == `"no"` || s == "false" || s == "0" {
+		return false
+	}
+	return true
+}
+
+func extractVideoID(rawPath string) string {
+	u, err := url.Parse(rawPath)
+	if err == nil {
+		if v := u.Query().Get("v"); v != "" {
+			return v
+		}
+	}
+	if strings.HasPrefix(rawPath, "youtu.be/") {
+		return strings.TrimPrefix(rawPath, "youtu.be/")
+	}
+	return ""
+}
+
+func (m *Model) syncRepeatFromMPV() {
+	if m.loopFile {
+		m.repeat = repeatOne
+	} else if m.loopPlaylist {
+		m.repeat = repeatAll
+	} else {
+		m.repeat = repeatOff
+	}
+}
+
+func (m *Model) handleProperty(ev player.Event) tea.Cmd {
+	if len(ev.Data) == 0 || string(ev.Data) == "null" {
+		return nil
+	}
+	switch ev.Name {
+	case "pause":
+		var p bool
+		if json.Unmarshal(ev.Data, &p) == nil {
+			m.paused = p
+		}
+	case "time-pos":
+		var t float64
+		if json.Unmarshal(ev.Data, &t) == nil {
+			m.timePos = t
+			m.syncLyricsOffset()
+		}
+	case "duration":
+		var d float64
+		if json.Unmarshal(ev.Data, &d) == nil {
+			m.duration = d
+		}
+	case "shuffle":
+		var b bool
+		if json.Unmarshal(ev.Data, &b) == nil {
+			m.shuffle = b
+		}
+	case "loop-file":
+		m.loopFile = loopActive(ev.Data)
+		m.syncRepeatFromMPV()
+	case "loop-playlist":
+		m.loopPlaylist = loopActive(ev.Data)
+		m.syncRepeatFromMPV()
+	case "path":
+		var p string
+		if json.Unmarshal(ev.Data, &p) == nil {
+			if vid := extractVideoID(p); vid != "" && vid != m.currentVideoID {
+				tracks := m.q.Tracks()
+				for i, t := range tracks {
+					if t.VideoID == vid {
+						if cur, ok := m.q.JumpTo(i); ok {
+							m.currentVideoID = vid
+							m.timePos = 0
+							m.duration = 0
+							m.lyrics = nil
+							m.lyricsErr = nil
+							m.lyricsLoading = true
+							m.lyricsOffset = 0
+							m.loadErr = ""
+							for ri, rt := range m.results {
+								if rt.VideoID == vid {
+									m.selected = ri
+									m.ensureVisible(m.middleVisibleRows())
+									break
+								}
+							}
+							if m.activePlaylist != "" {
+								_ = state.Save(state.State{
+									PlaylistID:    m.activePlaylist,
+									PlaylistTitle: m.activePlaylistTitle,
+									TrackVideoID:  cur.VideoID,
+								})
+							}
+							m.syncQueueOffset()
+							return lyricsCmd(cur)
+						}
+						break
+					}
+				}
+			}
+		}
+	case "playlist-pos":
+		var pos int
+		if json.Unmarshal(ev.Data, &pos) == nil && pos >= 0 {
+			if cur, ok := m.q.JumpTo(pos); ok {
+				if m.currentVideoID != cur.VideoID {
+					m.currentVideoID = cur.VideoID
+					m.timePos = 0
+					m.duration = 0
+					m.lyrics = nil
+					m.lyricsErr = nil
+					m.lyricsLoading = true
+					m.lyricsOffset = 0
+					m.syncQueueOffset()
+					return lyricsCmd(cur)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (m Model) handlePopupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -878,10 +1094,33 @@ func (m Model) handleMouseRightClick(x, y int) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) middleRadioLayout(width int) (startX, endX int) {
+	title := m.middleTitle
+	if title == "" {
+		title = "Tracks"
+	}
+	btnText := "[Song Radio]"
+	if m.radioLoading {
+		btnText = "[loading radio...]"
+	}
+	maxTitleW := width - len(btnText) - 2
+	if maxTitleW < 4 {
+		maxTitleW = 4
+	}
+	titlePlain := truncate(title, maxTitleW)
+	startX = lipgloss.Width(titlePlain) + 2
+	endX = startX + len(btnText)
+	return startX, endX
+}
+
 func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 	headerH := lipgloss.Height(m.headerView())
 	bodyH := m.bodyHeight()
-	searchH := lipgloss.Height(m.searchView())
+	searchH := 0
+	if s := m.searchView(); s != "" {
+		searchH = lipgloss.Height(s)
+	}
+
 	popupH := 0
 	if m.popup != popupNone {
 		popupH = lipgloss.Height(m.popupView())
@@ -893,22 +1132,24 @@ func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 		switch {
 		case x >= pl.shuffleStart && x < pl.shuffleEnd:
 			m.shuffle = !m.shuffle
+			_ = m.p.SetShuffle(m.shuffle)
 			return m, nil
 		case x == pl.playX:
 			_ = m.p.TogglePause()
 			return m, nil
-		case x >= pl.barStartX && x < pl.barEndX && m.duration > 0:
+		case pl.barEndX > pl.barStartX && x >= pl.barStartX && x <= pl.barEndX && m.duration > 0:
 			barW := pl.barEndX - pl.barStartX
-			if barW > 0 {
-				ratio := float64(x-pl.barStartX) / float64(barW)
-				if ratio < 0 {
-					ratio = 0
-				}
-				if ratio > 1 {
-					ratio = 1
-				}
-				_ = m.p.Seek(ratio * m.duration)
+			ratio := float64(x-pl.barStartX) / float64(barW)
+			if ratio < 0 {
+				ratio = 0
 			}
+			if ratio > 1 {
+				ratio = 1
+			}
+			target := ratio * m.duration
+			_ = m.p.Seek(target)
+			m.timePos = target
+			m.syncLyricsOffset()
 			return m, nil
 		case x >= pl.repeatStart && x < pl.repeatEnd:
 			switch m.repeat {
@@ -919,6 +1160,7 @@ func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 			default:
 				m.repeat = repeatOff
 			}
+			_ = m.p.SetRepeat(m.repeat.String())
 			return m, nil
 		}
 		return m, nil
@@ -943,6 +1185,13 @@ func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 		switch {
 		case leftW > 0 && x < leftW:
 			m.focus = focusPlaylists
+		case x >= midStart && x < midEnd:
+			rs, re := m.middleRadioLayout(midW)
+			relX := x - midStart
+			if relX >= rs && relX < re {
+				return m.goToSongRadio()
+			}
+			m.focus = focusTracks
 		case x >= rightStart && rightW > 0:
 			if m.pane == paneQueue {
 				m.pane = paneLyrics
@@ -973,8 +1222,7 @@ func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 			m.ensureVisible(m.middleVisibleRows())
 			m.q.Replace(m.results...)
 			if t, ok := m.q.JumpTo(idx); ok {
-				next, cmd := m.beginTrack(t)
-				return next, cmd
+				return m.startQueueAndPlay(t, true)
 			}
 		}
 
@@ -986,8 +1234,7 @@ func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 				owner := rows[vIdx].owner
 				if owner >= 0 {
 					if t, ok := m.q.JumpTo(owner); ok {
-						next, cmd := m.beginTrack(t)
-						return next, cmd
+						return m.startQueueAndPlay(t, true)
 					}
 				}
 			}
@@ -1046,62 +1293,6 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
-}
-
-func (m Model) nextTrackOnEnd() (ytmusic.Track, bool) {
-	if m.repeat == repeatOne {
-		return m.q.Current()
-	}
-	if m.shuffle {
-		return m.randomTrack()
-	}
-	if m.repeat == repeatAll {
-		if t, ok := m.q.Next(); ok {
-			return t, true
-		}
-		return m.q.JumpTo(0)
-	}
-	return m.q.Next()
-}
-
-func (m Model) randomTrack() (ytmusic.Track, bool) {
-	tracks := m.q.Tracks()
-	if len(tracks) == 0 {
-		return ytmusic.Track{}, false
-	}
-	if len(tracks) == 1 {
-		return m.q.Current()
-	}
-	cur := m.q.Pos()
-	idx := rand.Intn(len(tracks))
-	if idx == cur {
-		idx = (idx + 1) % len(tracks)
-	}
-	return m.q.JumpTo(idx)
-}
-
-func (m *Model) handleProperty(ev player.Event) {
-	if len(ev.Data) == 0 || string(ev.Data) == "null" {
-		return
-	}
-	switch ev.Name {
-	case "pause":
-		var p bool
-		if json.Unmarshal(ev.Data, &p) == nil {
-			m.paused = p
-		}
-	case "time-pos":
-		var t float64
-		if json.Unmarshal(ev.Data, &t) == nil {
-			m.timePos = t
-			m.syncLyricsOffset()
-		}
-	case "duration":
-		var d float64
-		if json.Unmarshal(ev.Data, &d) == nil {
-			m.duration = d
-		}
-	}
 }
 
 func (m Model) View() tea.View {
@@ -1358,8 +1549,8 @@ func (m Model) progressMetrics(w int) (shufflePlain, centerPlain, repeatPlain st
 	}
 	repeatPlain = "[" + repeatLabel + "]"
 
-	sideW := len(shufflePlain) + len(repeatPlain) + 4
-	timeW := len(icon) + 1 + len(posStr) + 3 + len(durStr)
+	sideW := lipgloss.Width(shufflePlain) + lipgloss.Width(repeatPlain) + 4
+	timeW := lipgloss.Width(icon) + 1 + len(posStr) + 3 + len(durStr)
 	availBar := w - sideW - timeW - 1
 	if availBar >= 8 {
 		barW = availBar
@@ -1380,8 +1571,12 @@ func (m Model) progressMetrics(w int) (shufflePlain, centerPlain, repeatPlain st
 }
 
 func (m Model) progressLayout(w int) progressLayout {
-	shufflePlain, centerPlain, repeatPlain, barW, _, _, _ := m.progressMetrics(w)
-	fullW := len(shufflePlain) + 2 + len(centerPlain) + 2 + len(repeatPlain)
+	shufflePlain, centerPlain, repeatPlain, barW, icon, _, _ := m.progressMetrics(w)
+	shuffleW := lipgloss.Width(shufflePlain)
+	centerW := lipgloss.Width(centerPlain)
+	repeatW := lipgloss.Width(repeatPlain)
+
+	fullW := shuffleW + 2 + centerW + 2 + repeatW
 	startX := (w - fullW) / 2
 	if startX < 0 {
 		startX = 0
@@ -1389,14 +1584,14 @@ func (m Model) progressLayout(w int) progressLayout {
 	pl := progressLayout{
 		startX:       startX,
 		shuffleStart: startX,
-		shuffleEnd:   startX + len(shufflePlain),
+		shuffleEnd:   startX + shuffleW,
 	}
 	centerStart := pl.shuffleEnd + 2
 	pl.playX = centerStart
-	pl.barStartX = centerStart + 2
+	pl.barStartX = centerStart + lipgloss.Width(icon) + 1
 	pl.barEndX = pl.barStartX + barW
-	pl.repeatStart = centerStart + len(centerPlain) + 2
-	pl.repeatEnd = pl.repeatStart + len(repeatPlain)
+	pl.repeatStart = centerStart + centerW + 2
+	pl.repeatEnd = pl.repeatStart + repeatW
 	return pl
 }
 
@@ -1461,9 +1656,9 @@ func (m Model) footerView() string {
 	case m.focus == focusPlaylists && m.playlistsVisible():
 		hint = "j/k select · enter open · d delete · a add · ctrl+j tracks · tab pane · s shuffle · r repeat · q quit"
 	case len(m.results) > 0:
-		hint = "j/k move · enter play · a add to playlist · esc close · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · q quit"
+		hint = "j/k move · enter play · a add · R radio · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · q quit"
 	default:
-		hint = "/ search · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · q quit"
+		hint = "/ search · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · R radio · q quit"
 	}
 	return dimStyle.Width(w).Render(padRight(truncate(hint, w), w))
 }
@@ -1535,13 +1730,32 @@ func (m Model) middlePane(height, width int) string {
 	if title == "" {
 		title = "Tracks"
 	}
-	headerPlain := padRight(truncate(title, width), width)
-	header := accentStyle.Width(width).Render(headerPlain)
-	if m.focus != focusTracks {
-		header = dimStyle.Width(width).Render(headerPlain)
+	btnText := "[Song Radio]"
+	if m.radioLoading {
+		btnText = "[loading radio...]"
 	}
-	lines := []string{header}
+	maxTitleW := width - len(btnText) - 2
+	if maxTitleW < 4 {
+		maxTitleW = 4
+	}
+	titlePlain := truncate(title, maxTitleW)
+	gapW := 2
+	used := lipgloss.Width(titlePlain) + gapW + len(btnText)
+	padW := width - used
+	if padW < 0 {
+		padW = 0
+	}
+	titleStyled := accentStyle.Bold(true).Render(titlePlain)
+	if m.focus != focusTracks {
+		titleStyled = dimStyle.Bold(true).Render(titlePlain)
+	}
+	btnStyled := yellowStyle.Bold(true).Render(btnText)
+	if m.radioLoading {
+		btnStyled = dimStyle.Render(btnText)
+	}
+	header := titleStyled + baseLineStyle.Render(strings.Repeat(" ", gapW)) + btnStyled + baseLineStyle.Render(strings.Repeat(" ", padW))
 
+	lines := []string{header}
 	remaining := height - 1
 	if remaining < 1 {
 		remaining = 1
