@@ -128,6 +128,8 @@ func (p *Player) Events() <-chan Event {
 func (p *Player) Close() error {
 	var err error
 	if p.conn != nil {
+		// Ask mpv to quit: on Windows, Kill may only stop a launcher shim.
+		_ = Send(p.conn, "quit")
 		err = p.conn.Close()
 	}
 	if p.cmd != nil && p.cmd.Process != nil {
@@ -156,9 +158,9 @@ func Start(socketPath string) (*exec.Cmd, net.Conn, error) {
 
 	var conn net.Conn
 	var lastErr error
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		c, err := net.Dial("unix", socketPath)
+		c, err := dialIPC(socketPath)
 		if err == nil {
 			conn = c
 			break

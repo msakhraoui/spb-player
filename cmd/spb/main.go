@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -117,7 +116,7 @@ func runImport(link string) {
 func runTUI(query string) {
 	ensureCookie()
 
-	sock := filepath.Join(os.TempDir(), fmt.Sprintf("spb-%d.sock", os.Getpid()))
+	sock := player.SocketPath()
 	p, err := player.New(sock)
 	if err != nil {
 		log.Fatal(err)
