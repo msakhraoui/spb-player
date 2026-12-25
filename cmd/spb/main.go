@@ -38,8 +38,6 @@ func main() {
 	}
 }
 
-// ensureCookie loads a cookie from the browser only if no valid saved cookie
-// exists yet, so a manually pasted cookie is never clobbered on launch/import.
 func ensureCookie() {
 	if _, err := ytmusic.LoadCookie(); err == nil {
 		return
@@ -95,8 +93,8 @@ func runImport(link string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
-	res, err := importer.Import(ctx, link, func(done, total int) {
-		fmt.Printf("\r%d/%d matched...", done, total)
+	res, err := importer.Import(ctx, link, func(matched, total int) {
+		fmt.Printf("\r%d/%d matched...", matched, total)
 	})
 	fmt.Println()
 
@@ -128,7 +126,16 @@ func runTUI(query string) {
 		_ = p.Close()
 	}()
 
-	if err := p.Observe("pause", "time-pos", "duration"); err != nil {
+	if err := p.Observe(
+		"pause",
+		"time-pos",
+		"duration",
+		"playlist-pos",
+		"path",
+		"shuffle",
+		"loop-file",
+		"loop-playlist",
+	); err != nil {
 		log.Print(err)
 		return
 	}
@@ -144,7 +151,6 @@ func runTUI(query string) {
 		} else if len(tracks) == 0 {
 			log.Printf("no results for %q", query)
 		} else {
-			// tui.Init() loads the first track into mpv.
 			q.Add(tracks...)
 		}
 	}
