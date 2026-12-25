@@ -15,30 +15,47 @@ import (
 
 func firefoxProfileDirs() []string {
 	var roots []string
-
 	home, _ := os.UserHomeDir()
 	cfg, _ := os.UserConfigDir()
 
 	switch runtime.GOOS {
 	case "darwin":
-		roots = append(roots,
-			filepath.Join(home, "Library", "Application Support", "Firefox", "Profiles"),
-			filepath.Join(home, "Library", "Application Support", "LibreWolf", "Profiles"),
-		)
+		if home != "" {
+			app := filepath.Join(home, "Library", "Application Support")
+			roots = append(roots,
+				filepath.Join(app, "Firefox", "Profiles"),
+				filepath.Join(app, "LibreWolf", "Profiles"),
+				filepath.Join(app, "zen", "Profiles"),
+				filepath.Join(app, "Waterfox", "Profiles"),
+				filepath.Join(app, "Floorp", "Profiles"),
+			)
+		}
 	case "windows":
 		if appdata := os.Getenv("APPDATA"); appdata != "" {
 			roots = append(roots,
 				filepath.Join(appdata, "Mozilla", "Firefox", "Profiles"),
 				filepath.Join(appdata, "LibreWolf", "Profiles"),
+				filepath.Join(appdata, "zen", "Profiles"),
+				filepath.Join(appdata, "Waterfox", "Profiles"),
+				filepath.Join(appdata, "Floorp", "Profiles"),
 			)
 		}
 	default:
 		if home != "" {
 			roots = append(roots,
 				filepath.Join(home, ".mozilla", "firefox"),
+				filepath.Join(home, ".config", "mozilla", "firefox"),
 				filepath.Join(home, ".librewolf"),
+				filepath.Join(home, ".config", "librewolf", "librewolf"),
+				filepath.Join(home, ".zen"),
+				filepath.Join(home, ".config", "zen"),
+				filepath.Join(home, ".waterfox"),
+				filepath.Join(home, ".floorp"),
+				filepath.Join(home, ".config", "floorp"),
+				// Flatpak / Snap
 				filepath.Join(home, ".var", "app", "org.mozilla.firefox", ".mozilla", "firefox"),
 				filepath.Join(home, "snap", "firefox", "common", ".mozilla", "firefox"),
+				filepath.Join(home, ".var", "app", "io.github.zen_browser.zen", ".zen"),
 			)
 		}
 		if cfg != "" {
@@ -60,7 +77,6 @@ func firefoxProfileDirs() []string {
 			dirs = append(dirs, dir)
 		}
 	}
-
 	for _, root := range roots {
 		add(root)
 		matches, _ := filepath.Glob(filepath.Join(root, "*"))
@@ -83,11 +99,11 @@ func firefoxProfileDirs() []string {
 	return dirs
 }
 
-// BrowserCookie reads YouTube cookies from the newest Firefox/LibreWolf profile.
+// BrowserCookie reads YouTube cookies from the newest Firefox-family profile.
 func BrowserCookie() (string, error) {
 	profiles := firefoxProfileDirs()
 	if len(profiles) == 0 {
-		return "", errors.New("no Firefox/LibreWolf profile with cookies.sqlite found")
+		return "", errors.New("no Firefox/LibreWolf/Zen profile found; paste cookie manually with `spb auth`")
 	}
 
 	var lastErr error
@@ -101,7 +117,7 @@ func BrowserCookie() (string, error) {
 	if lastErr != nil {
 		return "", lastErr
 	}
-	return "", errors.New("browser cookies have no SAPISID (sign in to music.youtube.com in Firefox/LibreWolf)")
+	return "", errors.New("browser cookies have no SAPISID (sign in to music.youtube.com in Firefox/LibreWolf/Zen)")
 }
 
 // RefreshCookie replaces the saved cookie with fresh cookies from the browser.
@@ -140,7 +156,8 @@ func readFirefoxCookies(profileDir string) (string, error) {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT name, value, host, path FROM moz_cookies WHERE host LIKE '%youtube.com'`)
+	rows, err := db.Query(`SELECT name, value, host, path FROM moz_cookies
+		WHERE host = 'youtube.com' OR host LIKE '%.youtube.com'`)
 	if err != nil {
 		return "", fmt.Errorf("query moz_cookies: %w", err)
 	}
@@ -165,7 +182,6 @@ func readFirefoxCookies(profileDir string) (string, error) {
 		return "", errors.New("no youtube.com cookies found in profile")
 	}
 
-	// Longer path first so a more specific path cookie wins when deduping by name.
 	sort.Slice(cookies, func(i, j int) bool {
 		if len(cookies[i].path) != len(cookies[j].path) {
 			return len(cookies[i].path) > len(cookies[j].path)
