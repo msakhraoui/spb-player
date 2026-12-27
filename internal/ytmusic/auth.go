@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +29,10 @@ const (
 	authClientNum     = "67"
 )
 
-var authHTTPClient = &http.Client{Timeout: 30 * time.Second}
+var (
+	authHTTPClient = &http.Client{Timeout: 30 * time.Second}
+	emailRe        = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+)
 
 func configDir() (string, error) {
 	if d := os.Getenv("SPB_CONFIG_DIR"); d != "" {
@@ -40,7 +45,6 @@ func configDir() (string, error) {
 	return filepath.Join(base, "spb-player"), nil
 }
 
-// CookiePath returns $SPB_COOKIE_FILE or ~/.config/spb-player/cookie.
 func CookiePath() (string, error) {
 	if p := os.Getenv("SPB_COOKIE_FILE"); p != "" {
 		return p, nil
@@ -52,8 +56,49 @@ func CookiePath() (string, error) {
 	return filepath.Join(dir, "cookie"), nil
 }
 
+func AuthUserPath() (string, error) {
+	if p := os.Getenv("SPB_AUTHUSER_FILE"); p != "" {
+		return p, nil
+	}
+	dir, err := configDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "authuser"), nil
+}
+
+func LoadPreferredAuthUser() string {
+	p, err := AuthUserPath()
+	if err != nil {
+		return ""
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func SavePreferredAuthUser(u string) error {
+	u = strings.TrimSpace(u)
+	if u == "" {
+		u = "0"
+	}
+	p, err := AuthUserPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(u+"\n"), 0o600)
+}
+
 func googAuthUser() string {
 	if v := os.Getenv("SPB_GOOG_AUTHUSER"); v != "" {
+		return v
+	}
+	if v := LoadPreferredAuthUser(); v != "" {
 		return v
 	}
 	return "0"
@@ -101,9 +146,7 @@ func sapisidFromCookie(cookie string) string {
 	return ""
 }
 
-// BuildAuthorization builds the multi-hash header:
-// SAPISIDHASH ... SAPISID1PHASH ... SAPISID3PHASH ...
-func BuildAuthorization(cookie string, now time.Time) (string, error) {
+func BuildAuthorizationForOrigin(cookie, origin string, now time.Time) (string, error) {
 	ts := now.Unix()
 	var parts []string
 
@@ -118,13 +161,17 @@ func BuildAuthorization(cookie string, now time.Time) (string, error) {
 		if p.value == "" {
 			continue
 		}
-		sum := sha1.Sum([]byte(fmt.Sprintf("%d %s %s", ts, p.value, musicOrigin)))
+		sum := sha1.Sum([]byte(fmt.Sprintf("%d %s %s", ts, p.value, origin)))
 		parts = append(parts, fmt.Sprintf("%s %d_%x", p.scheme, ts, sum))
 	}
 	if len(parts) == 0 {
 		return "", errors.New("cookie has no SAPISID / __Secure-*-PAPISID")
 	}
 	return strings.Join(parts, " "), nil
+}
+
+func BuildAuthorization(cookie string, now time.Time) (string, error) {
+	return BuildAuthorizationForOrigin(cookie, musicOrigin, now)
 }
 
 func SaveCookie(raw string) error {
@@ -206,11 +253,7 @@ func baseBody(extra map[string]any) map[string]any {
 	return m
 }
 
-func newAuthRequest(ctx context.Context, endpoint string, body any) (*http.Request, error) {
-	cookie, err := LoadCookie()
-	if err != nil {
-		return nil, fmt.Errorf("load ytmusic cookie: %w", err)
-	}
+func newAuthRequestWithCookie(ctx context.Context, cookie, endpoint string, body any, authUser string) (*http.Request, error) {
 	authHeader, err := BuildAuthorization(cookie, time.Now())
 	if err != nil {
 		return nil, err
@@ -239,11 +282,19 @@ func newAuthRequest(ctx context.Context, endpoint string, body any) (*http.Reque
 	req.Header.Set("User-Agent", authUserAgent)
 	req.Header.Set("X-Youtube-Client-Name", authClientNum)
 	req.Header.Set("X-Youtube-Client-Version", authClientVersion)
-	req.Header.Set("X-Goog-AuthUser", googAuthUser())
+	req.Header.Set("X-Goog-AuthUser", authUser)
 	if pid := googPageID(); pid != "" {
 		req.Header.Set("X-Goog-PageId", pid)
 	}
 	return req, nil
+}
+
+func newAuthRequest(ctx context.Context, endpoint string, body any) (*http.Request, error) {
+	cookie, err := LoadCookie()
+	if err != nil {
+		return nil, fmt.Errorf("load ytmusic cookie: %w", err)
+	}
+	return newAuthRequestWithCookie(ctx, cookie, endpoint, body, googAuthUser())
 }
 
 func postAuthed(ctx context.Context, endpoint string, body any) ([]byte, int, error) {
@@ -261,6 +312,394 @@ func postAuthed(ctx context.Context, endpoint string, body any) ([]byte, int, er
 		return b, resp.StatusCode, fmt.Errorf("ytmusic %s: %s: %s", endpoint, resp.Status, authSnippet(b))
 	}
 	return b, resp.StatusCode, nil
+}
+
+func postWithCookie(ctx context.Context, cookie, endpoint string, body any, authUser string) ([]byte, int, error) {
+	req, err := newAuthRequestWithCookie(ctx, cookie, endpoint, body, authUser)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := authHTTPClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return b, resp.StatusCode, fmt.Errorf("ytmusic %s: %s", endpoint, resp.Status)
+	}
+	return b, resp.StatusCode, nil
+}
+
+func extractEmailField(v any) string {
+	var found string
+	var walk func(any)
+	walk = func(x any) {
+		if found != "" {
+			return
+		}
+		switch m := x.(type) {
+		case map[string]any:
+			if raw, ok := m["email"]; ok {
+				switch e := raw.(type) {
+				case string:
+					if strings.Contains(e, "@") {
+						found = e
+						return
+					}
+				case map[string]any:
+					txt := textFromRuns(e)
+					if strings.Contains(txt, "@") {
+						found = txt
+						return
+					}
+				}
+			}
+			for _, val := range m {
+				walk(val)
+			}
+		case []any:
+			for _, val := range m {
+				walk(val)
+			}
+		}
+	}
+	walk(v)
+	return found
+}
+
+func extractEmailFromJSON(v any) string {
+	if e := extractEmailField(v); e != "" {
+		return e
+	}
+	var found string
+	var walk func(any)
+	walk = func(x any) {
+		if found != "" {
+			return
+		}
+		switch m := x.(type) {
+		case map[string]any:
+			for _, val := range m {
+				walk(val)
+			}
+		case []any:
+			for _, val := range m {
+				walk(val)
+			}
+		case string:
+			if match := emailRe.FindString(m); match != "" {
+				found = match
+			}
+		}
+	}
+	walk(v)
+	return found
+}
+
+func extractAccountNameFromJSON(v any) string {
+	var found string
+	var walk func(any)
+	walk = func(x any) {
+		if found != "" {
+			return
+		}
+		switch m := x.(type) {
+		case map[string]any:
+			for _, k := range []string{"accountName", "displayName", "channelHandle"} {
+				if raw, ok := m[k]; ok {
+					if s, ok := raw.(string); ok && s != "" && !strings.Contains(s, "@") {
+						found = s
+						return
+					}
+					if mm, ok := raw.(map[string]any); ok {
+						if txt := textFromRuns(mm); txt != "" && !strings.Contains(txt, "@") {
+							found = txt
+							return
+						}
+					}
+				}
+			}
+			for _, val := range m {
+				walk(val)
+			}
+		case []any:
+			for _, val := range m {
+				walk(val)
+			}
+		}
+	}
+	walk(v)
+	return found
+}
+
+type AccountCandidate struct {
+	AuthUser string
+	Email    string
+	Name     string
+}
+
+const listAccountsURL = "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard"
+
+func ListGoogleAccounts(ctx context.Context, googleCookie string) []AccountCandidate {
+	googleCookie = normalizeCookie(googleCookie)
+	if googleCookie == "" {
+		return nil
+	}
+
+	fetch := func(withAuth bool) ([]byte, int) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, listAccountsURL, nil)
+		if err != nil {
+			return nil, 0
+		}
+		req.Header.Set("User-Agent", authUserAgent)
+		req.Header.Set("Cookie", googleCookie)
+		req.Header.Set("Accept", "application/json,text/plain,*/*")
+		req.Header.Set("X-Goog-AuthUser", "0")
+		req.Header.Set("X-Origin", "https://accounts.google.com")
+		req.Header.Set("Origin", "https://accounts.google.com")
+		if withAuth {
+			if h, err := BuildAuthorizationForOrigin(googleCookie, "https://accounts.google.com", time.Now()); err == nil {
+				req.Header.Set("Authorization", h)
+			}
+		}
+		resp, err := authHTTPClient.Do(req)
+		if err != nil {
+			return nil, 0
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		return b, resp.StatusCode
+	}
+
+	var body []byte
+	var status int
+	if sapisidFromCookie(googleCookie) != "" {
+		body, status = fetch(true)
+		if status != http.StatusOK || len(body) == 0 {
+			body, status = fetch(false)
+		}
+	} else {
+		body, status = fetch(false)
+	}
+	if status != http.StatusOK || len(body) == 0 {
+		return nil
+	}
+
+	s := strings.TrimSpace(string(body))
+	if strings.HasPrefix(s, ")]}'") {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			s = s[i+1:]
+		} else {
+			s = strings.TrimPrefix(s, ")]}'")
+		}
+	}
+
+	var root any
+	if json.Unmarshal([]byte(s), &root) != nil {
+		return nil
+	}
+
+	seen := map[string]bool{}
+	var out []AccountCandidate
+
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			email, _ := x["email"].(string)
+			if email == "" {
+				if raw, ok := x["email"]; ok {
+					if mm, ok := raw.(map[string]any); ok {
+						email = textFromRuns(mm)
+					}
+				}
+			}
+			if email != "" && strings.Contains(email, "@") && !seen[strings.ToLower(email)] {
+				seen[strings.ToLower(email)] = true
+				idx := len(out)
+				if f, ok := x["index"].(float64); ok {
+					idx = int(f)
+				} else if f, ok := x["authuser"].(float64); ok {
+					idx = int(f)
+				} else if u, ok := x["authuser"].(string); ok {
+					if n, err := strconv.Atoi(u); err == nil {
+						idx = n
+					}
+				}
+				name, _ := x["displayName"].(string)
+				if name == "" {
+					name, _ = x["name"].(string)
+				}
+				out = append(out, AccountCandidate{
+					AuthUser: strconv.Itoa(idx),
+					Email:    email,
+					Name:     name,
+				})
+			}
+			for _, val := range x {
+				walk(val)
+			}
+		case []any:
+			for _, val := range x {
+				walk(val)
+			}
+		}
+	}
+	walk(root)
+
+	if len(out) == 0 {
+		for i, m := range emailRe.FindAllString(string(body), -1) {
+			key := strings.ToLower(m)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, AccountCandidate{AuthUser: strconv.Itoa(i), Email: m})
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		ai, _ := strconv.Atoi(out[i].AuthUser)
+		aj, _ := strconv.Atoi(out[j].AuthUser)
+		return ai < aj
+	})
+	return out
+}
+
+// AccountCandidates probes X-Goog-AuthUser 0..5 in parallel via account_menu.
+func AccountCandidates(ctx context.Context, cookie string) []AccountCandidate {
+	cookie = normalizeCookie(cookie)
+	if sapisidFromCookie(cookie) == "" {
+		return nil
+	}
+	body := baseBody(map[string]any{})
+
+	const maxUsers = 6
+	results := make([]*AccountCandidate, maxUsers)
+	var wg sync.WaitGroup
+
+	for i := 0; i < maxUsers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			u := strconv.Itoa(idx)
+			reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			b, _, err := postWithCookie(reqCtx, cookie, "account/account_menu", body, u)
+			if err != nil || len(b) == 0 {
+				return
+			}
+			var root any
+			if json.Unmarshal(b, &root) != nil {
+				return
+			}
+			email := extractEmailFromJSON(root)
+			name := extractAccountNameFromJSON(root)
+			if email == "" && strings.Contains(name, "@") {
+				email = name
+				name = ""
+			}
+			if email == "" && name == "" {
+				return
+			}
+			results[idx] = &AccountCandidate{AuthUser: u, Email: email, Name: name}
+		}(i)
+	}
+	wg.Wait()
+
+	seen := map[string]bool{}
+	var out []AccountCandidate
+	for _, r := range results {
+		if r == nil {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(r.Email))
+		if key == "" {
+			key = "authuser:" + r.AuthUser
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, *r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ai, ei := strconv.Atoi(out[i].AuthUser)
+		aj, ej := strconv.Atoi(out[j].AuthUser)
+		if ei == nil && ej == nil && ai != aj {
+			return ai < aj
+		}
+		return out[i].Email < out[j].Email
+	})
+	return out
+}
+
+// ListAccountsForProfile merges accounts from accounts.google.com and account_menu.
+func ListAccountsForProfile(ctx context.Context, p BrowserProfile) []AccountCandidate {
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		byEmail = map[string]AccountCandidate{}
+	)
+	add := func(list []AccountCandidate) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range list {
+			key := strings.ToLower(strings.TrimSpace(c.Email))
+			if key == "" {
+				key = "authuser:" + c.AuthUser
+			}
+			prev, exists := byEmail[key]
+			if !exists {
+				byEmail[key] = c
+				continue
+			}
+			if prev.Email == "" && c.Email != "" {
+				byEmail[key] = c
+			} else if prev.AuthUser == "" && c.AuthUser != "" {
+				prev.AuthUser = c.AuthUser
+				byEmail[key] = prev
+			}
+		}
+	}
+
+	if gc, err := ProfileGoogleCookie(p); err == nil && gc != "" {
+		wg.Add(1)
+		go func(cookie string) {
+			defer wg.Done()
+			add(ListGoogleAccounts(ctx, cookie))
+		}(gc)
+	}
+	if yc, _, err := BrowserCookieFor(p.Key()); err == nil && yc != "" {
+		wg.Add(1)
+		go func(cookie string) {
+			defer wg.Done()
+			add(AccountCandidates(ctx, cookie))
+		}(yc)
+	}
+	wg.Wait()
+
+	out := make([]AccountCandidate, 0, len(byEmail))
+	for _, c := range byEmail {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ai, ei := strconv.Atoi(out[i].AuthUser)
+		aj, ej := strconv.Atoi(out[j].AuthUser)
+		if ei == nil && ej == nil && ai != aj {
+			return ai < aj
+		}
+		return out[i].Email < out[j].Email
+	})
+	return out
+}
+
+func AccountEmail(ctx context.Context, cookie string) string {
+	if cands := AccountCandidates(ctx, cookie); len(cands) > 0 {
+		return cands[0].Email
+	}
+	return ""
 }
 
 func authSnippet(b []byte) string {
@@ -401,6 +840,11 @@ func editSucceeded(b []byte) bool {
 	if json.Unmarshal(b, &root) != nil {
 		return false
 	}
+	if m, ok := root.(map[string]any); ok {
+		if e, ok := m["error"]; ok && e != nil {
+			return false
+		}
+	}
 	found := false
 	ok := true
 	var walk func(any)
@@ -423,8 +867,5 @@ func editSucceeded(b []byte) bool {
 		}
 	}
 	walk(root)
-	if !found {
-		return true
-	}
-	return ok
+	return found && ok
 }

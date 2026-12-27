@@ -98,7 +98,6 @@ func parsePlaylistTracks(data []byte) ([]Track, error) {
 
 	var renderers []map[string]any
 
-	// Initial page / continuationContents shelf.
 	var shelves []map[string]any
 	walkByKey(root, "musicPlaylistShelfRenderer", &shelves)
 	walkByKey(root, "musicPlaylistShelfContinuation", &shelves)
@@ -108,7 +107,6 @@ func parsePlaylistTracks(data []byte) ([]Track, error) {
 		}
 	}
 
-	// Modern continuation responses.
 	var actions []map[string]any
 	walkByKey(root, "appendContinuationItemsAction", &actions)
 	for _, a := range actions {
@@ -132,14 +130,12 @@ func extractContinuationToken(node map[string]any) string {
 		return ""
 	}
 
-	// Legacy direct shape.
 	if cc, ok := ep["continuationCommand"].(map[string]any); ok {
 		if tok, ok := cc["token"].(string); ok && tok != "" {
 			return tok
 		}
 	}
 
-	// Modern wrapped shape: continuationEndpoint.commandExecutorCommand.commands[].
 	if cec, ok := ep["commandExecutorCommand"].(map[string]any); ok {
 		if cmds, ok := cec["commands"].([]any); ok {
 			for _, c := range cmds {
@@ -276,15 +272,13 @@ func findPlaylistContinuation(data []byte) string {
 	return ""
 }
 
-// isSignInPrompt detects YouTube Music's 200-OK signed-out response.
 func isSignInPrompt(b []byte) bool {
 	s := strings.ToLower(string(b))
 	for _, marker := range []string{
 		"you must be signed in",
-		"musicnotifiershelfrenderer",
-		"alertwithbuttonrenderer",
 		"me?signin",
-		"sign in to",
+		"\"signinendpoint\"",
+		"alertwithbuttonrenderer",
 	} {
 		if strings.Contains(s, marker) {
 			return true
@@ -293,7 +287,6 @@ func isSignInPrompt(b []byte) bool {
 	return false
 }
 
-// ListPlaylists returns the authenticated user's YouTube Music playlists.
 func ListPlaylists(ctx context.Context) ([]Playlist, error) {
 	var all []Playlist
 	seen := map[string]bool{}
@@ -333,7 +326,7 @@ func ListPlaylists(ctx context.Context) ([]Playlist, error) {
 					continue
 				}
 			}
-			return nil, fmt.Errorf("youtube music session expired or signed out — sign in to music.youtube.com in Firefox and retry")
+			return nil, fmt.Errorf("youtube music session expired or signed out — sign in to music.youtube.com and run `spb auth`")
 		}
 
 		for _, p := range pls {
@@ -352,7 +345,6 @@ func ListPlaylists(ctx context.Context) ([]Playlist, error) {
 	return all, nil
 }
 
-// PlaylistTracks returns all tracks in a YouTube Music playlist, in order.
 func PlaylistTracks(ctx context.Context, browseID string) ([]Track, error) {
 	id := normalizePlaylistBrowseID(browseID)
 	if id == "" {
@@ -395,7 +387,7 @@ func PlaylistTracks(ctx context.Context, browseID string) ([]Track, error) {
 					continue
 				}
 			}
-			return nil, fmt.Errorf("youtube music session expired or signed out — sign in to music.youtube.com in Firefox and retry")
+			return nil, fmt.Errorf("youtube music session expired or signed out — sign in to music.youtube.com and run `spb auth`")
 		}
 		all = append(all, tracks...)
 
