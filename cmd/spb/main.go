@@ -370,7 +370,17 @@ func runTUI(query string) {
 		_ = p.Close()
 	}()
 
-	if err := p.Observe("pause", "time-pos", "duration"); err != nil {
+	if err := p.Observe(
+		"pause",
+		"time-pos",
+		"duration",
+		"playlist-pos",
+		"path",
+		"shuffle",
+		"loop-file",
+		"loop-playlist",
+		"media-title",
+	); err != nil {
 		log.Print(err)
 		return
 	}

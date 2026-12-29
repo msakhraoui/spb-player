@@ -4,12 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
 type Playlist struct {
-	BrowseID string
-	Title    string
+	BrowseID   string
+	Title      string
+	TrackCount int
+}
+
+var trackCountRe = regexp.MustCompile(`(?i)(\d[\d,]*)\s*(song|songs|track|tracks)`)
+
+func parseTrackCountFromText(s string) int {
+	m := trackCountRe.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return 0
+	}
+	numStr := strings.ReplaceAll(m[1], ",", "")
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 func normalizePlaylistBrowseID(id string) string {
@@ -85,7 +103,9 @@ func parsePlaylists(data []byte) ([]Playlist, error) {
 			continue
 		}
 		seen[browseID] = true
-		out = append(out, Playlist{BrowseID: browseID, Title: title})
+		sub := textFromRuns(r["subtitle"])
+		count := parseTrackCountFromText(sub)
+		out = append(out, Playlist{BrowseID: browseID, Title: title, TrackCount: count})
 	}
 	return out, nil
 }
@@ -400,7 +420,6 @@ func PlaylistTracks(ctx context.Context, browseID string) ([]Track, error) {
 	return all, nil
 }
 
-// DeletePlaylist deletes a YouTube Music playlist owned by the current user.
 func DeletePlaylist(ctx context.Context, browseID string) error {
 	id := strings.TrimPrefix(strings.TrimSpace(browseID), "VL")
 	if id == "" {

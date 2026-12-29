@@ -703,6 +703,33 @@ func AccountEmail(ctx context.Context, cookie string) string {
 }
 
 func authSnippet(b []byte) string {
+	var root map[string]any
+	if json.Unmarshal(b, &root) == nil {
+		if e, ok := root["error"].(map[string]any); ok {
+			code := ""
+			if f, ok := e["code"].(float64); ok {
+				code = strconv.Itoa(int(f))
+			}
+			st, _ := e["status"].(string)
+			msg, _ := e["message"].(string)
+			parts := make([]string, 0, 3)
+			if code != "" {
+				parts = append(parts, "code="+code)
+			}
+			if st != "" {
+				parts = append(parts, "status="+st)
+			}
+			if msg != "" {
+				parts = append(parts, "message="+msg)
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, " ")
+			}
+		}
+		if s, ok := root["status"].(string); ok && s != "" {
+			return "status=" + s
+		}
+	}
 	s := strings.TrimSpace(string(b))
 	s = strings.ReplaceAll(s, "\n", " ")
 	if len(s) > 300 {
@@ -774,8 +801,39 @@ func findPlaylistID(data []byte) string {
 	return walk(root)
 }
 
+func likeVideo(ctx context.Context, videoID string) error {
+	body := baseBody(map[string]any{
+		"target": map[string]any{"videoId": videoID},
+	})
+	b, _, err := postAuthed(ctx, "like/like", body)
+	if err != nil {
+		return err
+	}
+	var root map[string]any
+	if json.Unmarshal(b, &root) == nil {
+		if e, ok := root["error"]; ok && e != nil {
+			return fmt.Errorf("like/like failed: %s", authSnippet(b))
+		}
+	}
+	return nil
+}
+
 func AddToPlaylist(ctx context.Context, playlistID string, videoIDs []string) error {
-	id := strings.TrimPrefix(playlistID, "VL")
+	id := strings.TrimPrefix(strings.TrimSpace(playlistID), "VL")
+
+	// Liked Music cannot be edited via browse/edit_playlist.
+	if id == "LM" {
+		for _, vid := range videoIDs {
+			if vid == "" {
+				continue
+			}
+			if err := likeVideo(ctx, vid); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	const batchSize = 50
 
 	for start := 0; start < len(videoIDs); start += batchSize {
@@ -808,7 +866,7 @@ func AddToPlaylist(ctx context.Context, playlistID string, videoIDs []string) er
 			b, status, err := postAuthed(ctx, "browse/edit_playlist", body)
 			if err == nil {
 				if !editSucceeded(b) {
-					return fmt.Errorf("browse/edit_playlist failed: %s", authSnippet(b))
+					return fmt.Errorf("browse/edit_playlist failed (playlist %s): %s", id, authSnippet(b))
 				}
 				lastErr = nil
 				break
@@ -836,36 +894,28 @@ func isPrecondition(b []byte) bool {
 }
 
 func editSucceeded(b []byte) bool {
-	var root any
-	if json.Unmarshal(b, &root) != nil {
+	var root map[string]any
+	if err := json.Unmarshal(b, &root); err != nil {
 		return false
 	}
-	if m, ok := root.(map[string]any); ok {
-		if e, ok := m["error"]; ok && e != nil {
-			return false
-		}
+	if e, ok := root["error"]; ok && e != nil {
+		return false
 	}
-	found := false
-	ok := true
-	var walk func(any)
-	walk = func(v any) {
-		switch x := v.(type) {
-		case map[string]any:
-			if s, isString := x["status"].(string); isString {
-				found = true
-				if !strings.Contains(strings.ToUpper(s), "SUCCEEDED") {
-					ok = false
+	if s, ok := root["status"].(string); ok && s != "" {
+		return strings.Contains(strings.ToUpper(s), "SUCCEEDED")
+	}
+	// No top-level status: a 2xx response without an error object is success.
+	if results, ok := root["playlistEditResults"].([]any); ok {
+		for _, r := range results {
+			if rm, ok := r.(map[string]any); ok {
+				if s, ok := rm["status"].(string); ok && s != "" &&
+					!strings.Contains(strings.ToUpper(s), "SUCCEEDED") {
+					return false
 				}
 			}
-			for _, val := range x {
-				walk(val)
-			}
-		case []any:
-			for _, val := range x {
-				walk(val)
-			}
 		}
 	}
-	walk(root)
-	return found && ok
+	_, hasCtx := root["responseContext"]
+	_, hasResults := root["playlistEditResults"]
+	return hasCtx || hasResults
 }
