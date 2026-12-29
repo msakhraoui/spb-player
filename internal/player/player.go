@@ -31,46 +31,25 @@ func (p *Player) Load(url string) error {
 	return Send(p.conn, "loadfile", url)
 }
 
-// LoadPlaylist replaces mpv's internal playlist with urls and plays startIdx.
-// Having the full queue inside mpv's playlist enables mpv-mpris Next/Prev/Seek.
 func (p *Player) LoadPlaylist(urls []string, startIdx int) error {
-	clean := make([]string, 0, len(urls))
-	for _, u := range urls {
-		if u != "" {
-			clean = append(clean, u)
-		}
+	if len(urls) == 0 {
+		return nil
 	}
-	if len(clean) == 0 {
-		return Send(p.conn, "playlist-clear")
-	}
-	if startIdx < 0 {
+	if startIdx < 0 || startIdx >= len(urls) {
 		startIdx = 0
 	}
-	if startIdx >= len(clean) {
-		startIdx = len(clean) - 1
+	if err := Send(p.conn, "stop"); err != nil {
+		return err
 	}
-
 	if err := Send(p.conn, "playlist-clear"); err != nil {
 		return err
 	}
-
-	// 1. Load the start track directly — this starts playback immediately.
-	if err := Send(p.conn, "loadfile", clean[startIdx]); err != nil {
-		return err
-	}
-
-	for i := 0; i < startIdx; i++ {
-		if err := Send(p.conn, "loadfile", clean[i], "insert-at", i); err != nil {
+	for _, u := range urls {
+		if err := Send(p.conn, "loadfile", u, "append"); err != nil {
 			return err
 		}
 	}
-
-	for i := startIdx + 1; i < len(clean); i++ {
-		if err := Send(p.conn, "loadfile", clean[i], "append"); err != nil {
-			return err
-		}
-	}
-	return nil
+	return Send(p.conn, "set_property", "playlist-pos", startIdx)
 }
 
 func (p *Player) TogglePause() error {
@@ -82,34 +61,32 @@ func (p *Player) Seek(seconds float64) error {
 }
 
 func (p *Player) Next() error {
-	return Send(p.conn, "playlist-next")
+	return Send(p.conn, "playlist-next", "force")
 }
 
 func (p *Player) Prev() error {
-	return Send(p.conn, "playlist-prev")
+	return Send(p.conn, "playlist-prev", "force")
 }
 
 func (p *Player) SetShuffle(on bool) error {
-	return Send(p.conn, "set", "shuffle", on)
+	v := "no"
+	if on {
+		v = "yes"
+	}
+	return Send(p.conn, "set_property", "shuffle", v)
 }
 
 func (p *Player) SetRepeat(mode string) error {
 	switch mode {
 	case "one":
-		if err := Send(p.conn, "set", "loop-playlist", "no"); err != nil {
-			return err
-		}
-		return Send(p.conn, "set", "loop-file", "inf")
+		_ = Send(p.conn, "set_property", "loop-playlist", "no")
+		return Send(p.conn, "set_property", "loop-file", "inf")
 	case "all":
-		if err := Send(p.conn, "set", "loop-file", "no"); err != nil {
-			return err
-		}
-		return Send(p.conn, "set", "loop-playlist", "inf")
+		_ = Send(p.conn, "set_property", "loop-file", "no")
+		return Send(p.conn, "set_property", "loop-playlist", "inf")
 	default:
-		if err := Send(p.conn, "set", "loop-file", "no"); err != nil {
-			return err
-		}
-		return Send(p.conn, "set", "loop-playlist", "no")
+		_ = Send(p.conn, "set_property", "loop-file", "no")
+		return Send(p.conn, "set_property", "loop-playlist", "no")
 	}
 }
 
@@ -128,8 +105,6 @@ func (p *Player) Events() <-chan Event {
 func (p *Player) Close() error {
 	var err error
 	if p.conn != nil {
-		// Ask mpv to quit: on Windows, Kill may only stop a launcher shim.
-		_ = Send(p.conn, "quit")
 		err = p.conn.Close()
 	}
 	if p.cmd != nil && p.cmd.Process != nil {
@@ -158,9 +133,9 @@ func Start(socketPath string) (*exec.Cmd, net.Conn, error) {
 
 	var conn net.Conn
 	var lastErr error
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		c, err := dialIPC(socketPath)
+		c, err := net.Dial("unix", socketPath)
 		if err == nil {
 			conn = c
 			break

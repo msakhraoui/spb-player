@@ -268,7 +268,7 @@ func waitForEvent(events <-chan player.Event) tea.Cmd {
 
 func searchCmd(query string) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		tracks, err := ytmusic.Search(ctx, query)
 		return searchMsg{query: query, tracks: tracks, err: err}
@@ -390,6 +390,14 @@ func (m Model) startQueueAndPlay(t ytmusic.Track, lyrics bool) (Model, tea.Cmd) 
 	m.loadErr = ""
 	m.currentVideoID = t.VideoID
 	m.retryCount = 0
+
+	for ri, rt := range m.results {
+		if rt.VideoID == t.VideoID {
+			m.selected = ri
+			m.ensureVisible(m.middleVisibleRows())
+			break
+		}
+	}
 
 	if m.activePlaylist != "" {
 		_ = state.Save(state.State{
@@ -549,7 +557,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		ev := player.Event(msg)
 		if ev.Event == "property-change" {
 			lyrCmd := m.handleProperty(ev)
-			return m, tea.Batch(waitForEvent(m.events), lyrCmd)
+			if lyrCmd != nil {
+				return m, tea.Batch(waitForEvent(m.events), lyrCmd)
+			}
+			return m, waitForEvent(m.events)
 		}
 		if ev.Event == "file-loaded" {
 			m.retryCount = 0
@@ -882,14 +893,26 @@ func loopActive(data json.RawMessage) bool {
 }
 
 func extractVideoID(rawPath string) string {
-	u, err := url.Parse(rawPath)
-	if err == nil {
+	if rawPath == "" {
+		return ""
+	}
+	if u, err := url.Parse(rawPath); err == nil {
 		if v := u.Query().Get("v"); v != "" {
 			return v
 		}
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		for i, p := range parts {
+			if (p == "shorts" || p == "embed" || p == "v") && i+1 < len(parts) {
+				return parts[i+1]
+			}
+		}
 	}
 	if strings.HasPrefix(rawPath, "youtu.be/") {
-		return strings.TrimPrefix(rawPath, "youtu.be/")
+		v := strings.TrimPrefix(rawPath, "youtu.be/")
+		if j := strings.IndexAny(v, "?#"); j >= 0 {
+			v = v[:j]
+		}
+		return v
 	}
 	return ""
 }
@@ -902,6 +925,70 @@ func (m *Model) syncRepeatFromMPV() {
 	} else {
 		m.repeat = repeatOff
 	}
+}
+
+func (m *Model) onTrackChanged(cur ytmusic.Track) tea.Cmd {
+	for ri, rt := range m.results {
+		if rt.VideoID == cur.VideoID {
+			if m.selected != ri {
+				m.selected = ri
+				m.ensureVisible(m.middleVisibleRows())
+			}
+			break
+		}
+	}
+
+	if m.currentVideoID == cur.VideoID {
+		return nil
+	}
+
+	m.currentVideoID = cur.VideoID
+	m.timePos = 0
+	m.duration = 0
+	m.lyrics = nil
+	m.lyricsErr = nil
+	m.lyricsLoading = true
+	m.lyricsOffset = 0
+	m.loadErr = ""
+	m.retryCount = 0
+
+	if m.activePlaylist != "" {
+		_ = state.Save(state.State{
+			PlaylistID:    m.activePlaylist,
+			PlaylistTitle: m.activePlaylistTitle,
+			TrackVideoID:  cur.VideoID,
+		})
+	}
+	m.syncQueueOffset()
+	return lyricsCmd(cur)
+}
+
+func (m *Model) syncTrackByIndex(idx int) tea.Cmd {
+	tracks := m.q.Tracks()
+	if idx < 0 || idx >= len(tracks) {
+		return nil
+	}
+	cur, ok := m.q.JumpTo(idx)
+	if !ok {
+		return nil
+	}
+	return m.onTrackChanged(cur)
+}
+
+func (m *Model) syncTrackByID(vid string) tea.Cmd {
+	if vid == "" {
+		return nil
+	}
+	for i, t := range m.q.Tracks() {
+		if t.VideoID == vid {
+			cur, ok := m.q.JumpTo(i)
+			if !ok {
+				return nil
+			}
+			return m.onTrackChanged(cur)
+		}
+	}
+	return nil
 }
 
 func (m *Model) handleProperty(ev player.Event) tea.Cmd {
@@ -939,57 +1026,14 @@ func (m *Model) handleProperty(ev player.Event) tea.Cmd {
 	case "path":
 		var p string
 		if json.Unmarshal(ev.Data, &p) == nil {
-			if vid := extractVideoID(p); vid != "" && vid != m.currentVideoID {
-				tracks := m.q.Tracks()
-				for i, t := range tracks {
-					if t.VideoID == vid {
-						if cur, ok := m.q.JumpTo(i); ok {
-							m.currentVideoID = vid
-							m.timePos = 0
-							m.duration = 0
-							m.lyrics = nil
-							m.lyricsErr = nil
-							m.lyricsLoading = true
-							m.lyricsOffset = 0
-							m.loadErr = ""
-							for ri, rt := range m.results {
-								if rt.VideoID == vid {
-									m.selected = ri
-									m.ensureVisible(m.middleVisibleRows())
-									break
-								}
-							}
-							if m.activePlaylist != "" {
-								_ = state.Save(state.State{
-									PlaylistID:    m.activePlaylist,
-									PlaylistTitle: m.activePlaylistTitle,
-									TrackVideoID:  cur.VideoID,
-								})
-							}
-							m.syncQueueOffset()
-							return lyricsCmd(cur)
-						}
-						break
-					}
-				}
+			if vid := extractVideoID(p); vid != "" {
+				return m.syncTrackByID(vid)
 			}
 		}
 	case "playlist-pos":
 		var pos int
 		if json.Unmarshal(ev.Data, &pos) == nil && pos >= 0 {
-			if cur, ok := m.q.JumpTo(pos); ok {
-				if m.currentVideoID != cur.VideoID {
-					m.currentVideoID = cur.VideoID
-					m.timePos = 0
-					m.duration = 0
-					m.lyrics = nil
-					m.lyricsErr = nil
-					m.lyricsLoading = true
-					m.lyricsOffset = 0
-					m.syncQueueOffset()
-					return lyricsCmd(cur)
-				}
-			}
+			return m.syncTrackByIndex(pos)
 		}
 	}
 	return nil
@@ -1792,7 +1836,7 @@ func (m Model) middlePane(height, width int) string {
 		}
 		for i := off; i < end; i++ {
 			t := m.results[i]
-			lines = append(lines, m.renderRow(t, i == m.selected, t.VideoID == playingID, width, m.focus == focusTracks))
+			lines = append(lines, m.renderRow(t, i+1, i == m.selected, t.VideoID == playingID, width, m.focus == focusTracks))
 		}
 	}
 	return renderPane(lines, height, width)
@@ -1822,7 +1866,7 @@ func (m Model) queueRows(width int) []paneRow {
 	}
 	pos := m.q.Pos()
 	var rows []paneRow
-	const markerW = 2
+	const markerW = 6
 	innerW := width - markerW
 	if innerW < 4 {
 		innerW = 4
@@ -1834,22 +1878,33 @@ func (m Model) queueRows(width int) []paneRow {
 		}
 		wrapped := wrapText(text, innerW)
 		for j, line := range wrapped {
-			marker := "  "
-			if i == pos && j == 0 {
-				marker = "♪ "
+			plainMarker := "      "
+			if j == 0 {
+				if i == pos {
+					plainMarker = fmt.Sprintf("♪ %3d ", i+1)
+				} else {
+					plainMarker = fmt.Sprintf("  %3d ", i+1)
+				}
 			}
-			rowPlain := padRight(truncate(marker+line, width), width)
+			rowPlain := padRight(truncate(plainMarker+line, width), width)
 			if i == pos {
 				rows = append(rows, paneRow{text: selectedStyle.Width(width).Render(rowPlain), owner: i})
 			} else {
-				styled := baseLineStyle.Width(width).Render(rowPlain)
-				if idx := strings.Index(rowPlain, " — "); idx >= 0 {
-					titlePart := rowPlain[:idx]
-					rest := rowPlain[idx:]
-					styled = baseLineStyle.Render(titlePart) + secondaryStyle.Render(rest)
-					if gap := width - lipgloss.Width(rowPlain); gap > 0 {
-						styled += baseLineStyle.Render(strings.Repeat(" ", gap))
-					}
+				var markerStyled string
+				if j == 0 {
+					markerStyled = baseLineStyle.Render("  ") + dimStyle.Render(fmt.Sprintf("%3d ", i+1))
+				} else {
+					markerStyled = baseLineStyle.Render("      ")
+				}
+				styledLine := baseLineStyle.Render(line)
+				if idx := strings.Index(line, " — "); idx >= 0 {
+					titlePart := line[:idx]
+					rest := line[idx:]
+					styledLine = baseLineStyle.Render(titlePart) + secondaryStyle.Render(rest)
+				}
+				styled := markerStyled + styledLine
+				if gap := width - lipgloss.Width(styled); gap > 0 {
+					styled += baseLineStyle.Render(strings.Repeat(" ", gap))
 				}
 				rows = append(rows, paneRow{text: styled, owner: i})
 			}
@@ -1945,13 +2000,15 @@ func (m Model) lyricsLines(maxH, width int) []string {
 	return out
 }
 
-func (m Model) renderRow(t ytmusic.Track, selected, playing bool, width int, focused bool) string {
-	markerPlain := "  "
-	markerStyle := baseLineStyle
+func (m Model) renderRow(t ytmusic.Track, num int, selected, playing bool, width int, focused bool) string {
+	prefixPlain := "  "
+	prefixStyle := baseLineStyle
 	if playing {
-		markerPlain = "♪ "
-		markerStyle = greenStyle.Bold(true)
+		prefixPlain = "♪ "
+		prefixStyle = greenStyle.Bold(true)
 	}
+	numPlain := fmt.Sprintf("%3d ", num)
+	markerPlain := prefixPlain + numPlain
 
 	const durW = 6
 	const gap = 1
@@ -2010,8 +2067,10 @@ func (m Model) renderRow(t ytmusic.Track, selected, playing bool, width int, foc
 		titleStyleRow = blueStyle.Bold(true)
 	}
 
+	markerStyled := prefixStyle.Render(prefixPlain) + dimStyle.Render(numPlain)
+
 	if avail >= 18 {
-		row := markerStyle.Render(markerPlain) +
+		row := markerStyled +
 			titleStyleRow.Render(titlePlain) +
 			baseLineStyle.Render(" ") +
 			secondaryStyle.Render(artistPlain) +
@@ -2023,7 +2082,7 @@ func (m Model) renderRow(t ytmusic.Track, selected, playing bool, width int, foc
 		return row
 	}
 
-	row := markerStyle.Render(markerPlain) +
+	row := markerStyled +
 		titleStyleRow.Render(mainPlain) +
 		baseLineStyle.Render(strings.Repeat(" ", gap)) +
 		yellowStyle.Render(durPlain)
