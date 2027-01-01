@@ -33,6 +33,8 @@ type Player interface {
 
 type mpvEventMsg player.Event
 
+type bootstrapMsg struct{}
+
 type retryMsg struct {
 	idx int
 }
@@ -93,6 +95,20 @@ type radioMsg struct {
 	err       error
 }
 
+const (
+	pageHome = iota
+	pageMain
+)
+
+type navState struct {
+	page           int
+	activePlaylist string
+	activeTitle    string
+	middleTitle    string
+	lastQuery      string
+	focus          focusPane
+}
+
 type paneMode int
 
 const (
@@ -140,17 +156,6 @@ const paneGutter = 3 // " │ "
 type paneRow struct {
 	text  string
 	owner int
-}
-
-type progressLayout struct {
-	startX       int
-	shuffleStart int
-	shuffleEnd   int
-	playX        int
-	barStartX    int
-	barEndX      int
-	repeatStart  int
-	repeatEnd    int
 }
 
 type Model struct {
@@ -206,6 +211,17 @@ type Model struct {
 
 	radioLoading bool
 
+	page      int
+	homePhase int
+	navStack  []navState
+	navPos    int
+
+	coverLines   []string
+	coverVideoID string
+	coverCols    int
+	coverRows    int
+	coverErr     bool
+
 	popup         popupMode
 	popupSelected int
 	popupInput    textinput.Model
@@ -237,6 +253,9 @@ func New(p Player, q *queue.Queue) Model {
 		height:           24,
 		focus:            focusTracks,
 		playlistsLoading: true,
+		page:             pageMain,
+		navStack:         []navState{{page: pageMain}},
+		navPos:           0,
 	}
 	if t, ok := q.Current(); ok {
 		m.lyricsLoading = true
@@ -369,8 +388,71 @@ func songRadioCmd(seed ytmusic.Track, seedTitle string) tea.Cmd {
 	}
 }
 
+func (m Model) currentNavState() navState {
+	return navState{
+		page:           m.page,
+		activePlaylist: m.activePlaylist,
+		activeTitle:    m.activePlaylistTitle,
+		middleTitle:    m.middleTitle,
+		lastQuery:      m.lastQuery,
+		focus:          m.focus,
+	}
+}
+
+func (m *Model) pushNavState(st navState) {
+	if m.navPos >= 0 && m.navPos < len(m.navStack) && m.navStack[m.navPos] == st {
+		return
+	}
+	if m.navPos+1 < len(m.navStack) {
+		m.navStack = m.navStack[:m.navPos+1]
+	}
+	m.navStack = append(m.navStack, st)
+	m.navPos = len(m.navStack) - 1
+}
+
+func (m Model) goBack() (Model, tea.Cmd) {
+	if m.navPos <= 0 {
+		return m, nil
+	}
+	m.navPos--
+	st := m.navStack[m.navPos]
+	return m.applyNavState(st)
+}
+
+func (m Model) goForward() (Model, tea.Cmd) {
+	if m.navPos+1 >= len(m.navStack) {
+		if m.page == pageHome {
+			m.pushNavState(navState{page: pageMain, focus: focusTracks})
+			m.page = pageMain
+			return m, m.syncCover()
+		}
+		return m, nil
+	}
+	m.navPos++
+	st := m.navStack[m.navPos]
+	return m.applyNavState(st)
+}
+
+func (m Model) applyNavState(st navState) (Model, tea.Cmd) {
+	m.page = st.page
+	m.activePlaylist = st.activePlaylist
+	m.activePlaylistTitle = st.activeTitle
+	m.middleTitle = st.middleTitle
+	m.lastQuery = st.lastQuery
+	m.focus = st.focus
+	m.searching = false
+	if m.page == pageHome {
+		return m, tea.Batch(m.syncCover(), homeTick())
+	}
+	return m, m.syncCover()
+}
+
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{waitForEvent(m.events), playlistsCmd()}
+	cmds := []tea.Cmd{
+		waitForEvent(m.events),
+		playlistsCmd(),
+		func() tea.Msg { return bootstrapMsg{} },
+	}
 	if t, ok := m.q.Current(); ok {
 		cmds = append(cmds, loadPlaylistCmd(m.p, m.q.Tracks(), m.q.Pos()), lyricsCmd(t))
 	} else if m.activePlaylist != "" {
@@ -412,6 +494,9 @@ func (m Model) startQueueAndPlay(t ytmusic.Track, lyrics bool) (Model, tea.Cmd) 
 	if lyrics {
 		cmds = append(cmds, lyricsCmd(t))
 	}
+	if c := m.requestCover(t); c != nil {
+		cmds = append(cmds, c)
+	}
 	return m, tea.Batch(cmds...)
 }
 
@@ -430,6 +515,8 @@ func (m Model) openPlaylist(idx int) (Model, tea.Cmd) {
 	m.lastQuery = ""
 	m.middleTitle = "Playlist: " + pl.Title
 	m.focus = focusTracks
+	m.page = pageMain
+	m.pushNavState(m.currentNavState())
 	return m, tea.Batch(playlistTracksCmd(pl.BrowseID, pl.Title), m.spinner.Tick)
 }
 
@@ -471,6 +558,29 @@ func (m Model) goToSongRadio() (Model, tea.Cmd) {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case bootstrapMsg:
+		return m, m.syncCover()
+
+	case homeTickMsg:
+		if m.page == pageHome {
+			m.homePhase++
+			return m, homeTick()
+		}
+		return m, nil
+
+	case coverMsg:
+		if msg.videoID != m.coverVideoID || msg.cols != m.coverCols || msg.rows != m.coverRows {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.coverErr = true
+			m.coverLines = nil
+		} else {
+			m.coverErr = false
+			m.coverLines = msg.lines
+		}
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -492,9 +602,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncPlaylistOffset()
 		m.syncQueueOffset()
 		m.syncLyricsOffset()
-		return m, nil
+		return m, m.syncCover()
 
 	case tea.MouseClickMsg:
+		if msg.Button != tea.MouseLeft && msg.Button != tea.MouseRight {
+			return m, nil
+		}
 		if m.popup != popupNone {
 			m.popup = popupNone
 			m.popupLoading = false
@@ -605,7 +718,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.playlistErr = nil
 		m.middleTitle = fmt.Sprintf("Search: %s", msg.query)
 		m.ensureVisible(m.middleVisibleRows())
-		return m, nil
+		return m, m.syncCover()
 
 	case playlistsMsg:
 		m.playlistsLoading = false
@@ -649,7 +762,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.middleTitle = "Playlist: " + msg.title
 		m.activePlaylistTitle = msg.title
 		m.ensureVisible(m.middleVisibleRows())
-		return m, nil
+		return m, m.syncCover()
 
 	case playlistCreatedMsg:
 		m.popupLoading = false
@@ -727,6 +840,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selected = 0
 				m.offset = 0
 				m.middleTitle = fmt.Sprintf("Search: %s", query)
+				m.page = pageMain
+				m.pushNavState(m.currentNavState())
 				return m, tea.Batch(searchCmd(query), m.spinner.Tick)
 
 			case "esc":
@@ -746,37 +861,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q":
 			return m, tea.Quit
 
-		case "ctrl+j":
-			m.focus = focusTracks
-			m.ensureVisible(m.middleVisibleRows())
-			m.syncPlaylistOffset()
-			return m, nil
-
-		case "ctrl+k":
-			if m.playlistsVisible() {
-				m.focus = focusPlaylists
-				m.syncPlaylistOffset()
-			}
-			return m, nil
-
-		case "/":
-			m.focus = focusTracks
-			cmd := m.input.Focus()
-			m.ensureVisible(m.middleVisibleRows())
-			return m, cmd
-
-		case "tab":
-			if m.pane == paneQueue {
-				m.pane = paneLyrics
-			} else {
-				m.pane = paneQueue
-			}
-			m.syncQueueOffset()
-			m.syncLyricsOffset()
-			return m, nil
-
 		case "p", " ", "space":
 			_ = m.p.TogglePause()
+			return m, nil
+
+		case "n":
+			_ = m.p.Next()
+			return m, nil
+
+		case "b":
+			_ = m.p.Prev()
 			return m, nil
 
 		case "s":
@@ -794,6 +888,57 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.repeat = repeatOff
 			}
 			_ = m.p.SetRepeat(m.repeat.String())
+			return m, nil
+
+		case "h", "left":
+			return m.goBack()
+
+		case "l", "right":
+			return m.goForward()
+
+		case "enter":
+			if m.page == pageHome {
+				return m.goForward()
+			}
+			if m.focus == focusPlaylists && m.playlistsVisible() {
+				return m.openPlaylist(m.playlistSelected)
+			}
+			if len(m.results) > 0 {
+				m.q.Replace(m.results...)
+				if t, ok := m.q.JumpTo(m.selected); ok {
+					return m.startQueueAndPlay(t, true)
+				}
+			}
+			return m, nil
+
+		case "ctrl+j":
+			m.focus = focusTracks
+			m.ensureVisible(m.middleVisibleRows())
+			m.syncPlaylistOffset()
+			return m, nil
+
+		case "ctrl+k":
+			if m.playlistsVisible() {
+				m.focus = focusPlaylists
+				m.syncPlaylistOffset()
+			}
+			return m, nil
+
+		case "/":
+			m.focus = focusTracks
+			m.page = pageMain
+			cmd := m.input.Focus()
+			m.ensureVisible(m.middleVisibleRows())
+			return m, cmd
+
+		case "tab":
+			if m.pane == paneQueue {
+				m.pane = paneLyrics
+			} else {
+				m.pane = paneQueue
+			}
+			m.syncQueueOffset()
+			m.syncLyricsOffset()
 			return m, nil
 
 		case "R":
@@ -821,46 +966,32 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 
-		case "n":
-			_ = m.p.Next()
-			return m, nil
-
-		case "b":
-			_ = m.p.Prev()
-			return m, nil
-
 		case "j", "down":
-			if m.focus == focusPlaylists && m.playlistsVisible() {
-				if m.playlistSelected < len(m.playlists)-1 {
-					m.playlistSelected++
-					m.syncPlaylistOffset()
+			if m.page == pageMain {
+				if m.focus == focusPlaylists && m.playlistsVisible() {
+					if m.playlistSelected < len(m.playlists)-1 {
+						m.playlistSelected++
+						m.syncPlaylistOffset()
+					}
+				} else if m.selected < len(m.results)-1 {
+					m.selected++
+					m.ensureVisible(m.middleVisibleRows())
+					return m, m.syncCover()
 				}
-			} else if m.selected < len(m.results)-1 {
-				m.selected++
-				m.ensureVisible(m.middleVisibleRows())
 			}
 			return m, nil
 
 		case "k", "up":
-			if m.focus == focusPlaylists && m.playlistsVisible() {
-				if m.playlistSelected > 0 {
-					m.playlistSelected--
-					m.syncPlaylistOffset()
-				}
-			} else if m.selected > 0 {
-				m.selected--
-				m.ensureVisible(m.middleVisibleRows())
-			}
-			return m, nil
-
-		case "enter":
-			if m.focus == focusPlaylists && m.playlistsVisible() {
-				return m.openPlaylist(m.playlistSelected)
-			}
-			if len(m.results) > 0 {
-				m.q.Replace(m.results...)
-				if t, ok := m.q.JumpTo(m.selected); ok {
-					return m.startQueueAndPlay(t, true)
+			if m.page == pageMain {
+				if m.focus == focusPlaylists && m.playlistsVisible() {
+					if m.playlistSelected > 0 {
+						m.playlistSelected--
+						m.syncPlaylistOffset()
+					}
+				} else if m.selected > 0 {
+					m.selected--
+					m.ensureVisible(m.middleVisibleRows())
+					return m, m.syncCover()
 				}
 			}
 			return m, nil
@@ -939,7 +1070,7 @@ func (m *Model) onTrackChanged(cur ytmusic.Track) tea.Cmd {
 	}
 
 	if m.currentVideoID == cur.VideoID {
-		return nil
+		return m.syncCover()
 	}
 
 	m.currentVideoID = cur.VideoID
@@ -960,7 +1091,12 @@ func (m *Model) onTrackChanged(cur ytmusic.Track) tea.Cmd {
 		})
 	}
 	m.syncQueueOffset()
-	return lyricsCmd(cur)
+
+	cmds := []tea.Cmd{lyricsCmd(cur)}
+	if c := m.syncCover(); c != nil {
+		cmds = append(cmds, c)
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) syncTrackByIndex(idx int) tea.Cmd {
@@ -1116,21 +1252,46 @@ func (m Model) handlePopupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) headerNavLayout(w int) (backStart, backEnd, fwdStart, fwdEnd int) {
+	backPlain := "[ ◀ Back ]"
+	fwdPlain := "[ Forward ▶ ]"
+	midW := len(backPlain) + 3 + len(fwdPlain)
+	start := (w - midW) / 2
+	if start < 8 {
+		start = 8
+	}
+	backStart = start
+	backEnd = backStart + len(backPlain)
+	fwdStart = backEnd + 3
+	fwdEnd = fwdStart + len(fwdPlain)
+	return
+}
+
 func (m Model) handleMouseRightClick(x, y int) (tea.Model, tea.Cmd) {
+	if m.page != pageMain {
+		return m, nil
+	}
 	headerH := lipgloss.Height(m.headerView())
 	bodyH := m.bodyHeight()
 	relY := y - headerH
-	if relY <= 0 || relY >= bodyH {
+	if relY < 0 || relY >= bodyH {
 		return m, nil
 	}
 	leftW, _, _ := m.contentWidths()
 	if leftW <= 0 || x >= leftW {
 		return m, nil
 	}
+	coverLines := m.coverBlockLines(bodyH, leftW)
+	ctrlLines := m.leftControlsView(leftW)
+	plH := bodyH - len(coverLines) - len(ctrlLines)
+	if relY >= plH || relY == 0 {
+		return m, nil
+	}
 	row := relY - 1
 	idx := m.playlistOffset + row
 	if idx >= 0 && idx < len(m.playlists) {
 		m.playlistSelected = idx
+		m.focus = focusPlaylists
 		m.popup = popupConfirmDelete
 		m.popupPlaylist = m.playlists[idx]
 		m.popupErr = ""
@@ -1143,9 +1304,9 @@ func (m Model) middleRadioLayout(width int) (startX, endX int) {
 	if title == "" {
 		title = "Tracks"
 	}
-	btnText := "[Song Radio]"
+	btnText := "[ ♫ Radio ]"
 	if m.radioLoading {
-		btnText = "[loading radio...]"
+		btnText = "[ loading... ]"
 	}
 	maxTitleW := width - len(btnText) - 2
 	if maxTitleW < 4 {
@@ -1158,58 +1319,34 @@ func (m Model) middleRadioLayout(width int) (startX, endX int) {
 }
 
 func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
+	// Header navigation arrows work on both pages
 	headerH := lipgloss.Height(m.headerView())
-	bodyH := m.bodyHeight()
-	searchH := 0
-	if s := m.searchView(); s != "" {
-		searchH = lipgloss.Height(s)
-	}
-
-	popupH := 0
-	if m.popup != popupNone {
-		popupH = lipgloss.Height(m.popupView())
-	}
-	progressStartY := headerH + bodyH + popupH + searchH
-
-	if y == progressStartY {
-		pl := m.progressLayout(m.screenWidth())
-		switch {
-		case x >= pl.shuffleStart && x < pl.shuffleEnd:
-			m.shuffle = !m.shuffle
-			_ = m.p.SetShuffle(m.shuffle)
-			return m, nil
-		case x == pl.playX:
-			_ = m.p.TogglePause()
-			return m, nil
-		case pl.barEndX > pl.barStartX && x >= pl.barStartX && x <= pl.barEndX && m.duration > 0:
-			barW := pl.barEndX - pl.barStartX
-			ratio := float64(x-pl.barStartX) / float64(barW)
-			if ratio < 0 {
-				ratio = 0
-			}
-			if ratio > 1 {
-				ratio = 1
-			}
-			target := ratio * m.duration
-			_ = m.p.Seek(target)
-			m.timePos = target
-			m.syncLyricsOffset()
-			return m, nil
-		case x >= pl.repeatStart && x < pl.repeatEnd:
-			switch m.repeat {
-			case repeatOff:
-				m.repeat = repeatAll
-			case repeatAll:
-				m.repeat = repeatOne
-			default:
-				m.repeat = repeatOff
-			}
-			_ = m.p.SetRepeat(m.repeat.String())
-			return m, nil
+	if y == 0 {
+		w := m.screenWidth()
+		bs, be, fs, fe := m.headerNavLayout(w)
+		if x >= bs && x < be {
+			return m.goBack()
 		}
+		if x >= fs && x < fe {
+			return m.goForward()
+		}
+		// Right page indicator toggles Home/Library
+		if x > w-16 {
+			if m.page == pageHome {
+				m.page = pageMain
+				return m, m.syncCover()
+			}
+			m.page = pageHome
+			m.pushNavState(navState{page: pageHome, focus: m.focus})
+			return m, tea.Batch(m.syncCover(), homeTick())
+		}
+	}
+
+	if m.page == pageHome {
 		return m, nil
 	}
 
+	bodyH := m.bodyHeight()
 	if y < headerH || y >= headerH+bodyH {
 		return m, nil
 	}
@@ -1225,39 +1362,109 @@ func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 		rightStart = midEnd + paneGutter
 	}
 
-	if relY == 0 {
-		switch {
-		case leftW > 0 && x < leftW:
-			m.focus = focusPlaylists
-		case x >= midStart && x < midEnd:
-			rs, re := m.middleRadioLayout(midW)
-			relX := x - midStart
-			if relX >= rs && relX < re {
-				return m.goToSongRadio()
-			}
-			m.focus = focusTracks
-		case x >= rightStart && rightW > 0:
-			if m.pane == paneQueue {
-				m.pane = paneLyrics
-			} else {
-				m.pane = paneQueue
-			}
-			m.syncQueueOffset()
-			m.syncLyricsOffset()
-		default:
-			m.focus = focusTracks
+	// Left pane
+	if leftW > 0 && x < leftW {
+		coverLines := m.coverBlockLines(bodyH, leftW)
+		ctrlLines := m.leftControlsView(leftW)
+		plH := bodyH - len(coverLines) - len(ctrlLines)
+		if plH < 1 {
+			plH = 1
 		}
+
+		// Controls: last 2 rows
+		if relY == bodyH-2 {
+			if x < leftW/2 {
+				m.shuffle = !m.shuffle
+				_ = m.p.SetShuffle(m.shuffle)
+			} else {
+				switch m.repeat {
+				case repeatOff:
+					m.repeat = repeatAll
+				case repeatAll:
+					m.repeat = repeatOne
+				default:
+					m.repeat = repeatOff
+				}
+				_ = m.p.SetRepeat(m.repeat.String())
+			}
+			return m, nil
+		}
+		if relY == bodyH-1 {
+			if x <= 2 {
+				_ = m.p.TogglePause()
+				return m, nil
+			}
+			iconW := 2
+			posStr := formatTime(m.timePos)
+			durStr := formatTime(m.duration)
+			timeStr := posStr + "/" + durStr
+			barW := leftW - iconW - len(timeStr) - 1
+			if barW >= 4 && m.duration > 0 {
+				bx := x - iconW
+				if bx >= 0 && bx < barW {
+					ratio := float64(bx) / float64(barW)
+					target := ratio * m.duration
+					_ = m.p.Seek(target)
+					m.timePos = target
+					m.syncLyricsOffset()
+				}
+			}
+			return m, nil
+		}
+
+		// Cover + caption
+		coverStart := plH
+		if relY >= coverStart && relY < plH+len(coverLines) {
+			m.page = pageHome
+			m.pushNavState(navState{page: pageHome, focus: m.focus})
+			return m, tea.Batch(m.syncCover(), homeTick())
+		}
+
+		// Playlists list
+		if relY < plH {
+			if relY == 0 {
+				m.focus = focusPlaylists
+				return m, nil
+			}
+			idx := m.playlistOffset + (relY - 1)
+			if idx >= 0 && idx < len(m.playlists) {
+				m.focus = focusPlaylists
+				return m.openPlaylist(idx)
+			}
+		}
+		return m, nil
+	}
+
+	// Middle pane header
+	if relY == 0 && x >= midStart && x < midEnd {
+		rs, re := m.middleRadioLayout(midW)
+		relX := x - midStart
+		if relX >= rs && relX < re {
+			return m.goToSongRadio()
+		}
+		m.focus = focusTracks
+		return m, nil
+	}
+
+	// Right pane header: click Queue / Lyrics tabs
+	if relY == 0 && rightW > 0 && x >= rightStart {
+		relX := x - rightStart
+		if relX < rightW/2 {
+			m.pane = paneQueue
+		} else {
+			m.pane = paneLyrics
+		}
+		m.syncQueueOffset()
+		m.syncLyricsOffset()
+		return m, nil
+	}
+
+	if relY == 0 {
 		return m, nil
 	}
 
 	row := relY - 1
 	switch {
-	case leftW > 0 && x < leftW:
-		idx := m.playlistOffset + row
-		if idx >= 0 && idx < len(m.playlists) {
-			return m.openPlaylist(idx)
-		}
-
 	case x >= midStart && x < midEnd:
 		idx := m.offset + row
 		if idx >= 0 && idx < len(m.results) {
@@ -1288,6 +1495,9 @@ func (m Model) handleMouseClick(x, y int) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleMouseWheel(x, y int, button tea.MouseButton) Model {
+	if m.page != pageMain {
+		return m
+	}
 	headerH := lipgloss.Height(m.headerView())
 	relY := y - headerH
 	if relY < 0 || relY >= m.bodyHeight() {
@@ -1342,10 +1552,18 @@ func maxInt(a, b int) int {
 func (m Model) View() tea.View {
 	header := m.headerView()
 	bodyH := m.bodyHeight()
-	body := m.bodyView(bodyH)
-	popup := m.popupView()
-	search := m.searchView()
-	progress := m.progressView()
+	var body string
+	if m.page == pageHome {
+		body = m.homeView(bodyH)
+	} else {
+		body = m.bodyView(bodyH)
+	}
+	popup := ""
+	search := ""
+	if m.page == pageMain {
+		popup = m.popupView()
+		search = m.searchView()
+	}
 	footer := m.footerView()
 
 	parts := []string{header, body}
@@ -1355,7 +1573,7 @@ func (m Model) View() tea.View {
 	if search != "" {
 		parts = append(parts, search)
 	}
-	parts = append(parts, progress, footer)
+	parts = append(parts, footer)
 
 	v := tea.NewView(lipgloss.JoinVertical(lipgloss.Left, parts...))
 	v.AltScreen = true
@@ -1444,7 +1662,7 @@ func (m Model) bodyView(height int) string {
 	var widths []int
 
 	if leftW > 0 {
-		panes = append(panes, m.playlistsPane(height, leftW))
+		panes = append(panes, m.leftPane(height, leftW))
 		widths = append(widths, leftW)
 	}
 	panes = append(panes, m.middlePane(height, midW))
@@ -1522,9 +1740,57 @@ func (m Model) playlistsVisible() bool {
 
 func (m Model) headerView() string {
 	w := m.screenWidth()
-	lines := []string{
-		titleStyle.Width(w).Render(padRight("spb", w)),
+	pageName := "Home"
+	if m.page == pageMain {
+		pageName = "Library"
 	}
+
+	leftTitle := titleStyle.Render("spb")
+	rightPage := dimStyle.Render(fmt.Sprintf("[ %d/2 %s ]", m.page+1, pageName))
+
+	bs, be, fs, fe := m.headerNavLayout(w)
+	_ = bs
+	_ = be
+	_ = fs
+	_ = fe
+
+	backPlain := "[ ◀ Back ]"
+	fwdPlain := "[ Forward ▶ ]"
+	backEnabled := m.navPos > 0
+	fwdEnabled := m.navPos+1 < len(m.navStack) || m.page == pageHome
+
+	var backStyled, fwdStyled string
+	if backEnabled {
+		backStyled = accentStyle.Bold(true).Render(backPlain)
+	} else {
+		backStyled = dimStyle.Render("[   Back   ]")
+	}
+	if fwdEnabled {
+		fwdStyled = greenStyle.Bold(true).Render(fwdPlain)
+	} else {
+		fwdStyled = dimStyle.Render("[ Forward ▶ ]")
+	}
+	navText := backStyled + baseLineStyle.Render("   ") + fwdStyled
+
+	leftW := lipgloss.Width(leftTitle)
+	rightW := lipgloss.Width(rightPage)
+	navW := lipgloss.Width(navText)
+
+	spacesLeft := 1
+	if w >= leftW+navW+rightW+4 {
+		spacesLeft = (w-navW)/2 - leftW
+		if spacesLeft < 1 {
+			spacesLeft = 1
+		}
+	}
+	spacesRight := w - leftW - navW - rightW - spacesLeft
+	if spacesRight < 1 {
+		spacesRight = 1
+	}
+
+	titleLine := leftTitle + baseLineStyle.Render(strings.Repeat(" ", spacesLeft)) + navText + baseLineStyle.Render(strings.Repeat(" ", spacesRight)) + rightPage
+
+	lines := []string{titleLine}
 	if t, ok := m.q.Current(); ok {
 		marker := accentStyle.Bold(true).Render("▶ ")
 		bodyText := nowPlayingStyle.Render(truncate(fmt.Sprintf("%s — %s (%s)", t.Artist, t.Title, t.Duration), w-2))
@@ -1570,91 +1836,140 @@ func (m Model) searchView() string {
 	return baseLineStyle.Render(strings.Repeat(" ", padL)) + box + baseLineStyle.Render(strings.Repeat(" ", padR))
 }
 
-func (m Model) progressMetrics(w int) (shufflePlain, centerPlain, repeatPlain string, barW int, icon, posStr, durStr string) {
-	icon = "▶"
-	if m.paused {
-		icon = "⏸"
+func (m Model) footerView() string {
+	w := m.screenWidth()
+	var hint string
+	switch {
+	case m.page == pageHome:
+		hint = "Click [ Forward ▶ ] or Enter → Library · space pause · n next · b prev · s shuffle · r repeat · q quit"
+	case m.popup != popupNone:
+		hint = "popup open · j/k move · enter select · esc cancel"
+	case m.input.Focused():
+		hint = "type query · enter search · esc close · ctrl+c quit"
+	case m.focus == focusPlaylists && m.playlistsVisible():
+		hint = "Click playlist to open · right-click delete · d delete · a add · ctrl+j tracks · tab pane · h/l back/fwd · q quit"
+	case len(m.results) > 0:
+		hint = "Click track to play · click cover = Home · click progress bar seek · a add · R radio · tab queue/lyrics · h/l back/fwd · q quit"
+	default:
+		hint = "Click panes/buttons or use / search · ctrl+k playlists · tab pane · space pause · n/b next/prev · h/l back/fwd · q quit"
 	}
-	posStr = formatTime(m.timePos)
-	durStr = formatTime(m.duration)
+	return dimStyle.Width(w).Render(padRight(truncate(hint, w), w))
+}
 
+func (m Model) coverBlockLines(bodyH, width int) []string {
+	ctrlH := 2
+	maxCoverRows := 8
+	if bodyH/3 < maxCoverRows {
+		maxCoverRows = bodyH / 3
+	}
+	if maxCoverRows < 4 {
+		maxCoverRows = 4
+	}
+
+	caption := func() string {
+		var cap string
+		if t, ok := m.q.Current(); ok {
+			cap = t.Artist + " — " + t.Title
+		} else if t, ok := m.pointedTrack(); ok {
+			cap = t.Artist + " — " + t.Title
+		}
+		if strings.TrimSpace(cap) == "" || strings.TrimSpace(cap) == "—" {
+			cap = "no track"
+		}
+		return nowPlayingStyle.Width(width).Render(padRight(truncate(cap, width), width))
+	}
+
+	if len(m.coverLines) > 0 {
+		rows := len(m.coverLines)
+		if rows > maxCoverRows {
+			rows = maxCoverRows
+		}
+		if rows < 1 {
+			rows = 1
+		}
+		var out []string
+		for i := 0; i < rows && i < len(m.coverLines); i++ {
+			l := m.coverLines[i]
+			lw := lipgloss.Width(l)
+			if lw < width {
+				padL := (width - lw) / 2
+				padR := width - lw - padL
+				l = baseLineStyle.Render(strings.Repeat(" ", padL)) + l + baseLineStyle.Render(strings.Repeat(" ", padR))
+			}
+			out = append(out, l)
+		}
+		out = append(out, caption())
+		return out
+	}
+
+	if m.coverVideoID != "" && !m.coverErr {
+		rows := m.coverRows
+		if rows > maxCoverRows {
+			rows = maxCoverRows
+		}
+		if rows < 1 {
+			rows = 1
+		}
+		var out []string
+		for i := 0; i < rows; i++ {
+			txt := ""
+			if i == rows/2 {
+				txt = "loading cover..."
+			}
+			out = append(out, dimStyle.Width(width).Render(padRight(centerPlainText(txt, width), width)))
+		}
+		out = append(out, caption())
+		return out
+	}
+
+	if m.coverErr && m.coverVideoID != "" {
+		return []string{
+			dimStyle.Width(width).Render(padRight(centerPlainText("no cover", width), width)),
+			caption(),
+		}
+	}
+	_ = ctrlH
+	return nil
+}
+
+func (m Model) leftControlsView(width int) []string {
+	sTxt := "[ S: Off ]"
 	if m.shuffle {
-		shufflePlain = "[shuffle: on]"
-	} else {
-		shufflePlain = "[shuffle: off]"
+		sTxt = "[ S: ON ]"
 	}
-
-	repeatLabel := "repeat: off"
+	rTxt := "[ R: Off ]"
 	switch m.repeat {
 	case repeatAll:
-		repeatLabel = "repeat: all"
+		rTxt = "[ R: All ]"
 	case repeatOne:
-		repeatLabel = "repeat: one"
+		rTxt = "[ R: One ]"
 	}
-	repeatPlain = "[" + repeatLabel + "]"
-
-	sideW := lipgloss.Width(shufflePlain) + lipgloss.Width(repeatPlain) + 4
-	timeW := lipgloss.Width(icon) + 1 + len(posStr) + 3 + len(durStr)
-	availBar := w - sideW - timeW - 1
-	if availBar >= 8 {
-		barW = availBar
-		if barW > 32 {
-			barW = 32
-		}
-	} else {
-		barW = 0
-	}
-
-	if barW > 0 {
-		barPlain := strings.Repeat("░", barW)
-		centerPlain = fmt.Sprintf("%s %s %s / %s", icon, barPlain, posStr, durStr)
-	} else {
-		centerPlain = fmt.Sprintf("%s %s / %s", icon, posStr, durStr)
-	}
-	return
-}
-
-func (m Model) progressLayout(w int) progressLayout {
-	shufflePlain, centerPlain, repeatPlain, barW, icon, _, _ := m.progressMetrics(w)
-	shuffleW := lipgloss.Width(shufflePlain)
-	centerW := lipgloss.Width(centerPlain)
-	repeatW := lipgloss.Width(repeatPlain)
-
-	fullW := shuffleW + 2 + centerW + 2 + repeatW
-	startX := (w - fullW) / 2
-	if startX < 0 {
-		startX = 0
-	}
-	pl := progressLayout{
-		startX:       startX,
-		shuffleStart: startX,
-		shuffleEnd:   startX + shuffleW,
-	}
-	centerStart := pl.shuffleEnd + 2
-	pl.playX = centerStart
-	pl.barStartX = centerStart + lipgloss.Width(icon) + 1
-	pl.barEndX = pl.barStartX + barW
-	pl.repeatStart = centerStart + centerW + 2
-	pl.repeatEnd = pl.repeatStart + repeatW
-	return pl
-}
-
-func (m Model) progressView() string {
-	w := m.screenWidth()
-	shufflePlain, _, repeatPlain, barW, icon, posStr, durStr := m.progressMetrics(w)
-
-	shuffleStyled := dimStyle.Render(shufflePlain)
+	sStyled := dimStyle.Render(sTxt)
 	if m.shuffle {
-		shuffleStyled = accentStyle.Render(shufflePlain)
+		sStyled = accentStyle.Bold(true).Render(sTxt)
 	}
-	repeatStyled := dimStyle.Render(repeatPlain)
+	rStyled := dimStyle.Render(rTxt)
 	if m.repeat != repeatOff {
-		repeatStyled = accentStyle.Render(repeatPlain)
+		rStyled = accentStyle.Bold(true).Render(rTxt)
+	}
+	row1 := sStyled + baseLineStyle.Render(" ") + rStyled
+	if lw := lipgloss.Width(row1); lw < width {
+		row1 += baseLineStyle.Render(strings.Repeat(" ", width-lw))
+	} else if lw > width {
+		row1 = dimStyle.Width(width).Render(padRight(truncate(sTxt+" "+rTxt, width), width))
 	}
 
-	var centerParts []string
-	centerParts = append(centerParts, accentStyle.Render(icon+" "))
-	if barW > 0 {
+	icon := "[▶]"
+	if m.paused {
+		icon = "[⏸]"
+	}
+	posStr := formatTime(m.timePos)
+	durStr := formatTime(m.duration)
+	timeStr := posStr + "/" + durStr
+	iconW := 3
+	barW := width - iconW - len(timeStr) - 1
+	var row2 string
+	if barW >= 4 {
 		ratio := 0.0
 		if m.duration > 0 {
 			ratio = m.timePos / m.duration
@@ -1669,54 +1984,32 @@ func (m Model) progressView() string {
 		if filled > barW {
 			filled = barW
 		}
-		centerParts = append(centerParts,
-			progressFilledStyle.Render(strings.Repeat("█", filled)),
-			progressEmptyStyle.Render(strings.Repeat("░", barW-filled)),
-		)
+		bar := progressFilledStyle.Render(strings.Repeat("█", filled)) + progressEmptyStyle.Render(strings.Repeat("░", barW-filled))
+		row2 = accentStyle.Bold(true).Render(icon) + bar + baseLineStyle.Render(" "+timeStr)
+	} else {
+		row2 = accentStyle.Bold(true).Render(icon) + baseLineStyle.Render(truncate(timeStr, maxInt(0, width-iconW)))
 	}
-	centerParts = append(centerParts, baseLineStyle.Render(" "+posStr+" / "+durStr))
-	center := strings.Join(centerParts, "")
-
-	midGap := baseLineStyle.Render("  ")
-	line := shuffleStyled + midGap + center + midGap + repeatStyled
-	lineW := lipgloss.Width(line)
-	if lineW >= w {
-		plain := truncate(shufflePlain+"  "+icon+" "+posStr+" / "+durStr+"  "+repeatPlain, w)
-		return baseLineStyle.Width(w).Render(padRight(plain, w))
+	if lw := lipgloss.Width(row2); lw < width {
+		row2 += baseLineStyle.Render(strings.Repeat(" ", width-lw))
+	} else if lw > width {
+		row2 = baseLineStyle.Width(width).Render(padRight(truncate(icon+" "+timeStr, width), width))
 	}
-	padL := (w - lineW) / 2
-	padR := w - lineW - padL
-	return baseLineStyle.Render(strings.Repeat(" ", padL)) + line + baseLineStyle.Render(strings.Repeat(" ", padR))
+	return []string{row1, row2}
 }
 
-func (m Model) footerView() string {
-	w := m.screenWidth()
-	var hint string
-	switch {
-	case m.popup != popupNone:
-		hint = "popup open · esc cancel"
-	case m.input.Focused():
-		hint = "type query · enter search · esc close · ctrl+c quit"
-	case m.focus == focusPlaylists && m.playlistsVisible():
-		hint = "j/k select · enter open · d delete · a add · ctrl+j tracks · tab pane · s shuffle · r repeat · q quit"
-	case len(m.results) > 0:
-		hint = "j/k move · enter play · a add · R radio · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · q quit"
-	default:
-		hint = "/ search · ctrl+k playlists · tab pane · space/p pause · n next · b prev · s shuffle · r repeat · R radio · q quit"
+func (m Model) playlistsListLines(maxH, width int) []string {
+	if maxH < 1 {
+		return nil
 	}
-	return dimStyle.Width(w).Render(padRight(truncate(hint, w), w))
-}
-
-func (m Model) playlistsPane(height, width int) string {
 	headerPlain := padRight(truncate("Playlists", width), width)
-	header := accentStyle.Width(width).Render(headerPlain)
+	header := accentStyle.Bold(true).Width(width).Render(headerPlain)
 	if m.focus != focusPlaylists {
 		header = dimStyle.Width(width).Render(headerPlain)
 	}
 	lines := []string{header}
-	remaining := height - 1
+	remaining := maxH - 1
 	if remaining < 1 {
-		remaining = 1
+		return lines[:1]
 	}
 
 	if len(m.playlists) == 0 {
@@ -1728,43 +2021,69 @@ func (m Model) playlistsPane(height, width int) string {
 		default:
 			lines = append(lines, dimStyle.Width(width).Render(padRight(truncate("no playlists", width), width)))
 		}
-		return renderPane(lines, height, width)
+	} else {
+		off := m.playlistOffset
+		if off < 0 {
+			off = 0
+		}
+		if off > len(m.playlists) {
+			off = len(m.playlists)
+		}
+		end := off + remaining
+		if end > len(m.playlists) {
+			end = len(m.playlists)
+		}
+		for i := off; i < end; i++ {
+			pl := m.playlists[i]
+			marker := "  "
+			playing := pl.BrowseID == m.activePlaylist
+			if i == m.playlistSelected && m.focus == focusPlaylists {
+				marker = "> "
+			} else if playing {
+				marker = "♪ "
+			}
+			rowPlain := padRight(truncate(marker+pl.Title, width), width)
+			if i == m.playlistSelected {
+				if m.focus == focusPlaylists {
+					lines = append(lines, selectedStyle.Width(width).Render(rowPlain))
+				} else {
+					lines = append(lines, unfocusedSelectedStyle.Width(width).Render(rowPlain))
+				}
+				continue
+			}
+			if playing {
+				lines = append(lines, accentStyle.Bold(true).Width(width).Render(rowPlain))
+			} else {
+				lines = append(lines, baseLineStyle.Width(width).Render(rowPlain))
+			}
+		}
 	}
 
-	off := m.playlistOffset
-	if off < 0 {
-		off = 0
+	for len(lines) < maxH {
+		lines = append(lines, baseLineStyle.Width(width).Render(strings.Repeat(" ", width)))
 	}
-	if off > len(m.playlists) {
-		off = len(m.playlists)
+	if len(lines) > maxH {
+		lines = lines[:maxH]
 	}
-	end := off + remaining
-	if end > len(m.playlists) {
-		end = len(m.playlists)
+	return lines
+}
+
+func (m Model) leftPane(height, width int) string {
+	ctrl := m.leftControlsView(width)
+	coverLines := m.coverBlockLines(height, width)
+	used := len(coverLines) + len(ctrl)
+	plH := height - used
+	if plH < 1 {
+		plH = 1
 	}
-	for i := off; i < end; i++ {
-		pl := m.playlists[i]
-		marker := "  "
-		playing := pl.BrowseID == m.activePlaylist
-		if i == m.playlistSelected && m.focus == focusPlaylists {
-			marker = "> "
-		} else if playing {
-			marker = "♪ "
-		}
-		rowPlain := padRight(truncate(marker+pl.Title, width), width)
-		if i == m.playlistSelected {
-			if m.focus == focusPlaylists {
-				lines = append(lines, selectedStyle.Width(width).Render(rowPlain))
-			} else {
-				lines = append(lines, unfocusedSelectedStyle.Width(width).Render(rowPlain))
-			}
-			continue
-		}
-		if playing {
-			lines = append(lines, accentStyle.Bold(true).Width(width).Render(rowPlain))
-		} else {
-			lines = append(lines, baseLineStyle.Width(width).Render(rowPlain))
-		}
+	pl := m.playlistsListLines(plH, width)
+
+	lines := make([]string, 0, len(coverLines)+len(pl)+len(ctrl))
+	lines = append(lines, pl...)
+	lines = append(lines, coverLines...)
+	lines = append(lines, ctrl...)
+	if len(lines) > height {
+		lines = lines[:height]
 	}
 	return renderPane(lines, height, width)
 }
@@ -1774,9 +2093,9 @@ func (m Model) middlePane(height, width int) string {
 	if title == "" {
 		title = "Tracks"
 	}
-	btnText := "[Song Radio]"
+	btnText := "[ ♫ Radio ]"
 	if m.radioLoading {
-		btnText = "[loading radio...]"
+		btnText = "[ loading... ]"
 	}
 	maxTitleW := width - len(btnText) - 2
 	if maxTitleW < 4 {
@@ -1843,13 +2162,16 @@ func (m Model) middlePane(height, width int) string {
 }
 
 func (m Model) rightPane(height, width int) string {
-	var headerText string
-	if m.pane == paneLyrics {
-		headerText = "Lyrics"
+	half := width / 2
+	var qTab, lTab string
+	if m.pane == paneQueue {
+		qTab = accentStyle.Bold(true).Render(padRight(truncate("[ Queue ]", half), half))
+		lTab = dimStyle.Render(padRight(truncate(" Lyrics ", width-half), width-half))
 	} else {
-		headerText = "Queue"
+		qTab = dimStyle.Render(padRight(truncate(" Queue ", half), half))
+		lTab = accentStyle.Bold(true).Render(padRight(truncate("[ Lyrics ]", width-half), width-half))
 	}
-	header := accentStyle.Width(width).Render(padRight(truncate(headerText, width), width))
+	header := qTab + lTab
 	lines := []string{header}
 	if m.pane == paneLyrics {
 		lines = append(lines, m.lyricsLines(height-1, width)...)
@@ -1878,15 +2200,15 @@ func (m Model) queueRows(width int) []paneRow {
 		}
 		wrapped := wrapText(text, innerW)
 		for j, line := range wrapped {
-			plainMarker := "      "
+			prefixPlain := "      "
 			if j == 0 {
 				if i == pos {
-					plainMarker = fmt.Sprintf("♪ %3d ", i+1)
+					prefixPlain = fmt.Sprintf("♪ %3d ", i+1)
 				} else {
-					plainMarker = fmt.Sprintf("  %3d ", i+1)
+					prefixPlain = fmt.Sprintf("  %3d ", i+1)
 				}
 			}
-			rowPlain := padRight(truncate(plainMarker+line, width), width)
+			rowPlain := padRight(truncate(prefixPlain+line, width), width)
 			if i == pos {
 				rows = append(rows, paneRow{text: selectedStyle.Width(width).Render(rowPlain), owner: i})
 			} else {
@@ -2066,7 +2388,6 @@ func (m Model) renderRow(t ytmusic.Track, num int, selected, playing bool, width
 	if playing {
 		titleStyleRow = blueStyle.Bold(true)
 	}
-
 	markerStyled := prefixStyle.Render(prefixPlain) + dimStyle.Render(numPlain)
 
 	if avail >= 18 {
@@ -2240,12 +2561,14 @@ func (m *Model) syncLyricsOffset() {
 }
 
 func (m Model) bodyHeight() int {
-	used := lipgloss.Height(m.headerView()) + lipgloss.Height(m.progressView()) + lipgloss.Height(m.footerView())
-	if m.input.Focused() {
-		used++
-	}
-	if m.popup != popupNone {
-		used += lipgloss.Height(m.popupView())
+	used := lipgloss.Height(m.headerView()) + lipgloss.Height(m.footerView())
+	if m.page == pageMain {
+		if m.input.Focused() {
+			used++
+		}
+		if m.popup != popupNone {
+			used += lipgloss.Height(m.popupView())
+		}
 	}
 	h := m.screenHeight() - used
 	if h < 1 {
