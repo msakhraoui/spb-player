@@ -11,6 +11,7 @@ type Track struct {
 	Title    string
 	Artist   string
 	Duration string
+	ThumbURL string
 }
 
 func (t Track) URL() string {
@@ -105,6 +106,58 @@ func artistAndDuration(runs []any) (artist, duration string) {
 	return artist, duration
 }
 
+func thumbURLFromRenderer(r map[string]any) string {
+	try := func(v any) string {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return ""
+		}
+		mr, ok := m["musicThumbnailRenderer"].(map[string]any)
+		if !ok {
+			return ""
+		}
+		th, ok := mr["thumbnail"].(map[string]any)
+		if !ok {
+			return ""
+		}
+		arr, ok := th["thumbnails"].([]any)
+		if !ok || len(arr) == 0 {
+			return ""
+		}
+		best := ""
+		bestW := -1
+		for _, it := range arr {
+			im, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			u, _ := im["url"].(string)
+			if u == "" {
+				continue
+			}
+			wf, _ := im["width"].(float64)
+			w := int(wf)
+			if w > bestW && w <= 800 {
+				best = u
+				bestW = w
+			}
+		}
+		if best == "" {
+			if im, ok := arr[0].(map[string]any); ok {
+				best, _ = im["url"].(string)
+			}
+		}
+		return best
+	}
+	if u := try(r["thumbnail"]); u != "" {
+		return u
+	}
+	if u := try(r["thumbnailRenderer"]); u != "" {
+		return u
+	}
+	return ""
+}
+
 func parseRenderer(r map[string]any) (Track, bool) {
 	var t Track
 
@@ -151,6 +204,8 @@ func parseRenderer(r map[string]any) (Track, bool) {
 			}
 		}
 	}
+
+	t.ThumbURL = thumbURLFromRenderer(r)
 
 	return t, true
 }
